@@ -962,6 +962,42 @@ class TestSimdScanBytes(CoveredUnitTest):
         self.test_data = array.array("B", [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x45, 0xF8])
         self.data_view = memoryview(self.test_data)
 
+    def test_scan_every_vector_lane_and_tail(self):
+        # In a baseline x86 build, runtime AVX2 dispatch still owes 32 lanes.
+        level = _speedups_module().simd_best_level()
+        kinds = [2, 3] if level == 3 else [level]
+        for kind in kinds:
+            for pattern in ("AB CD EF", "A? ?? ?F", "?? CD EF", "AB CD ??"):
+                sig = _speedups_signature(pattern, kind)
+                for offset in range(257):
+                    data = bytes(offset) + b"\xab\xcd\xef" + bytes(256 - offset)
+                    with self.subTest(kind=kind, pattern=pattern, offset=offset):
+                        self.assertEqual(_speedups_scan_bytes(data, sig), offset)
+
+    def test_scan_wildcard_edges_preserve_original_bounds(self):
+        sig = _speedups_signature("?? AB CD ??")
+        for data in (b"\xab\xcd\x00\x00", b"\x00\x00\xab\xcd"):
+            self.assertEqual(_speedups_scan_bytes(data, sig), -1)
+        self.assertEqual(_speedups_scan_bytes(bytes(64) + b"\xab\xcd\x00", sig), 63)
+        for pattern, size, expected in (("?? ??", 1, -1), ("?? ??", 2, 0)):
+            sig = _speedups_signature(pattern)
+            self.assertEqual(_speedups_scan_bytes(bytes(size), sig), expected)
+
+    def test_scan_matches_scalar_across_vector_boundaries(self):
+        rng = random.Random(27)
+        tokens = ("??", "A?", "?B", "AB", "00", "FF")
+        for _ in range(500):
+            size = rng.randrange(1, 24)
+            pattern = " ".join(rng.choices(tokens, k=size))
+            data = bytes(rng.choices((0, 0xAB, 0xFF), k=rng.randrange(1, 520)))
+            scalar = _speedups_signature(pattern, 1)
+            auto = _speedups_signature(pattern)
+            self.assertEqual(
+                _speedups_scan_bytes(data, auto),
+                _speedups_scan_bytes(data, scalar),
+                (pattern, data),
+            )
+
     def test_scan_bytes_exact_match(self):
         """Test scanning for an exact match."""
         sig = _speedups_signature("48 8B C4")

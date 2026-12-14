@@ -23,6 +23,7 @@ ctypedef fused candidate_offset_t:
 
 
 cdef extern from "simd_support.hpp":
+    int _compiled_arch_kind() noexcept nogil
     unsigned _tzcnt32_inline(unsigned x) noexcept nogil
     unsigned _scan32_anchors_inline(const unsigned char* base,
                                     const unsigned char* base_kminus1,
@@ -561,7 +562,8 @@ cdef inline const uint8_t* _simd_then_scalar(const uint8_t* s, const uint8_t* e,
                     if j == k - 1:
                         return s + i + o
                 em &= (em - 1)
-            i += 1  # Increment by 1, not stride! We need to check all positions
+            # Each mask covers every start in this vector, including overlaps.
+            i += stride
 
     # tail search: start scalar at first unprocessed start position
     return _safe_search(s + i, e, p, m, k)
@@ -695,7 +697,28 @@ def scan_bytes(const unsigned char[:] data_view, Signature sig) -> int:
     cdef const uint8_t* hit
     cdef int lvl
 
+    # Ignore unconstrained edges when choosing anchors. Shorten the data
+    # window by the same amounts to preserve the original legal starts.
+    cdef size_t first = 0
+    if m != NULL:
+        while first < k and m[first] == 0:
+            first += 1
+        if first == k:
+            return 0
+        while m[k - 1] == 0:
+            k -= 1
+            e -= 1
+        s += first
+        p += first
+        m += first
+        k -= first
+
     cdef int kind = sig.simd_kind()
+    # A forced backend from a different architecture has stub helpers.
+    if (kind in (2, 3) and _compiled_arch_kind() != 1) or (
+        kind == 4 and _compiled_arch_kind() != 2
+    ):
+        kind = 1
     if kind == 0:
         # Auto-select based on runtime/compile-time conservative probe
         lvl = simd_best_level()

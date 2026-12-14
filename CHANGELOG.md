@@ -4,6 +4,10 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 ## [Unreleased]
 
+### Fixed
+
+- SIMD searches now advance by a full vector and use the first and last constrained bytes as anchors. Fixed missed matches on ARM NEON and ensured baseline x86 builds check all 32 positions when dispatched to the AVX2 path.
+
 ## [1.17.0] - 2026-11-15
 
 ### Added

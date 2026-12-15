@@ -4,9 +4,15 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 ## [Unreleased]
 
+## [1.17.1] - 2026-12-15
+
 ### Fixed
 
-- SIMD searches now advance by a full vector and use the first and last constrained bytes as anchors. Fixed missed matches on ARM NEON and ensured baseline x86 builds check all 32 positions when dispatched to the AVX2 path.
+- **Signature searches on ARM64 with the optional speedups (`pip install sigmaker`) could miss matches.** The NEON scan dropped most candidate positions, so a search could return a later address or none, match counts came out too low, and a signature could be reported unique when it was not. Results now match the pure-Python scanner on every architecture. x86 results were already correct. (#103)
+
+### Changed
+
+- **Much faster SIMD byte scanning.** The scanner now tests a whole 16 or 32-byte vector of start positions per step instead of re-checking almost the same vector one byte at a time. On a 32 MiB no-match scan this is about 40x faster than 1.17.0 on x86-64 and about 30x faster on Apple Silicon. (#103, #104)
 
 ## [1.17.0] - 2026-11-15
 
@@ -82,7 +88,8 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 - **PyPI builds now run only for published releases.** Ordinary successful tests on `main` no longer launch an untagged wheel build, and the HCLI manifest version and exact PyPI dependency pin are synchronized from `sigmaker.__version__` during release preparation.
 
-[Unreleased]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.17.0...HEAD
+[Unreleased]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.17.1...HEAD
+[1.17.1]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.17.0...v1.17.1
 [1.17.0]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.16.0...v1.17.0
 [1.16.0]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.15.1...v1.16.0
 [1.15.1]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.15.0...v1.15.1

@@ -504,26 +504,39 @@ cdef inline const uint8_t* _safe_search(const uint8_t* s, const uint8_t* e,
         return e
 
 
-ctypedef unsigned (*anchor_fn_t)(const unsigned char* base,
-                                 const unsigned char* base_kminus1,
-                                 unsigned char p0, unsigned char pk,
-                                 int m0, int mk) noexcept nogil
+cdef const uint8_t* _verify_lanes(const uint8_t* s, const uint8_t* p,
+                                  const uint8_t* m, size_t k, unsigned em) noexcept nogil:
+    # Both endpoints already matched. Check interiors in address order.
+    cdef unsigned o
+    cdef size_t j
+    while em:
+        o = _tzcnt32(em)
+        if k == 2:
+            return s + o
+        if m == NULL:
+            if memcmp(<const void*>(s + o + 1), <const void*>(p + 1), <size_t>(k - 2)) == 0:
+                return s + o
+        else:
+            j = 1
+            while j < k - 1:
+                if (s[o + j] & m[j]) != p[j]:
+                    break
+                j += 1
+            if j == k - 1:
+                return s + o
+        em &= (em - 1)
+    return NULL
 
-ctypedef size_t (*scan_core_fn_t)(const uint8_t* s, const uint8_t* e,
-                                  const uint8_t* p, const uint8_t* m,
-                                  size_t k) noexcept nogil
-                                  
-                                  
+
 cdef inline const uint8_t* _simd_then_scalar(const uint8_t* s, const uint8_t* e,
                                              const uint8_t* p, const uint8_t* m,
                                              size_t k,
-                                             size_t stride,
-                                             anchor_fn_t scan_anchors) noexcept nogil:
+                                             size_t stride) noexcept nogil:
     cdef:
         size_t n = <size_t>(e - s)
         size_t i = 0
-        unsigned em, o
-        size_t j
+        unsigned em
+        const uint8_t* hit
         size_t vec_last_start
         size_t total_starts
         unsigned char p0, pk
@@ -536,8 +549,9 @@ cdef inline const uint8_t* _simd_then_scalar(const uint8_t* s, const uint8_t* e,
     total_starts = n - k + 1
     p0 = p[0]
     pk = p[k-1]
-    m0 = -1
-    mk = -1
+    # A full mask keeps exact and masked anchors on the same SIMD path.
+    m0 = 0xFF
+    mk = 0xFF
     if m != NULL:
         m0 = <int>m[0]
         mk = <int>m[k-1]
@@ -545,23 +559,18 @@ cdef inline const uint8_t* _simd_then_scalar(const uint8_t* s, const uint8_t* e,
     if total_starts >= stride:
         vec_last_start = total_starts - stride
         while i <= vec_last_start:
-            em = scan_anchors(s + i, s + i + k - 1, p0, pk, m0, mk)
-            while em:
-                o = _tzcnt32(em)
-                if k == 2:
-                    return s + i + o
-                if m == NULL:
-                    if memcmp(<const void*>(s + i + o + 1), <const void*>(p + 1), <size_t>(k - 2)) == 0:
-                        return s + i + o
-                else:
-                    j = 1
-                    while j < k - 1:
-                        if (s[i + o + j] & m[j]) != p[j]:
-                            break
-                        j += 1
-                    if j == k - 1:
-                        return s + i + o
-                em &= (em - 1)
+            # Direct calls let the compiler hoist broadcasts out of the loop.
+            # The 16-lane backend is fixed by the build architecture.
+            if stride == 32:
+                em = _scan32_anchors_inline(s + i, s + i + k - 1, p0, pk, m0, mk)
+            elif _compiled_arch_kind() == 2:
+                em = _scan16_anchors_inline(s + i, s + i + k - 1, p0, pk, m0, mk)
+            else:
+                em = _scan16_anchors_sse2_inline(s + i, s + i + k - 1, p0, pk, m0, mk)
+            if em:
+                hit = _verify_lanes(s + i, p, m, k, em)
+                if hit != NULL:
+                    return hit
             # Each mask covers every start in this vector, including overlaps.
             i += stride
 
@@ -573,17 +582,17 @@ cdef inline const uint8_t* _simd_then_scalar(const uint8_t* s, const uint8_t* e,
 cdef inline const uint8_t* _avx_search(const uint8_t* s, const uint8_t* e,
                                        const uint8_t* p, const uint8_t* m,
                                        size_t k) noexcept nogil:
-    return _simd_then_scalar(s, e, p, m, k, 32, _scan32_anchors_inline)
+    return _simd_then_scalar(s, e, p, m, k, 32)
 
 cdef inline const uint8_t* _neon_search(const uint8_t* s, const uint8_t* e,
                                         const uint8_t* p, const uint8_t* m,
                                         size_t k) noexcept nogil:
-    return _simd_then_scalar(s, e, p, m, k, 16, _scan16_anchors_inline)
+    return _simd_then_scalar(s, e, p, m, k, 16)
     
 cdef inline const uint8_t* _sse2_search(const uint8_t* s, const uint8_t* e,
                                         const uint8_t* p, const uint8_t* m,
                                         size_t k) noexcept nogil:
-    return _simd_then_scalar(s, e, p, m, k, 16, _scan16_anchors_sse2_inline)
+    return _simd_then_scalar(s, e, p, m, k, 16)
     
     
 cdef inline const uint8_t* _scan_range(const uint8_t* s, const uint8_t* e,

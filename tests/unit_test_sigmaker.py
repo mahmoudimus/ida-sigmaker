@@ -962,6 +962,16 @@ class TestSimdScanBytes(CoveredUnitTest):
         self.test_data = array.array("B", [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x45, 0xF8])
         self.data_view = memoryview(self.test_data)
 
+    def test_scan_checks_all_candidates_in_address_order(self):
+        # Earlier lanes pass both anchors but fail the interior check.
+        data = bytearray(b"\xab" * 96)
+        data[12] = data[27] = 0xCD
+        for pattern in ("AB CD AB", "A? ?D ?B"):
+            sig = _speedups_signature(pattern)
+            self.assertEqual(_speedups_scan_bytes(data, sig), 11)
+            self.assertEqual(_speedups_scan_bytes(memoryview(data)[12:], sig), 14)
+            self.assertEqual(_speedups_scan_bytes(memoryview(data)[27:], sig), -1)
+
     def test_scan_every_vector_lane_and_tail(self):
         # In a baseline x86 build, runtime AVX2 dispatch still owes 32 lanes.
         level = _speedups_module().simd_best_level()

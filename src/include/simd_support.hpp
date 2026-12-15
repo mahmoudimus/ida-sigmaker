@@ -16,7 +16,7 @@
 
 // AVX2 support for x86_64
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#if defined(__AVX2__) || defined(__AVX__)
+#if defined(__AVX2__)
 #include <immintrin.h>
 #endif
 #endif
@@ -98,7 +98,7 @@ extern "C"
     {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
         return 1; // x86/AVX2 helpers compiled in
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
     return 2; // ARM/NEON helpers compiled in
 #else
     return 0; // portable only
@@ -187,7 +187,7 @@ extern "C"
                                                   int m0, int mk)
     {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#if defined(__AVX2__) || defined(__AVX__)
+#if defined(__AVX2__)
         const __m256i v_s0 = _mm256_loadu_si256((const __m256i *)base);
         const __m256i v_s1 = _mm256_loadu_si256((const __m256i *)base_kminus1);
 
@@ -220,9 +220,13 @@ extern "C"
         const __m256i both = _mm256_and_si256(e0, e1);
         return (unsigned)_mm256_movemask_epi8(both);
 #else
-        // Fallback to SSE2 when AVX2 not available
-        return _scan16_anchors_sse2_inline(base, base_kminus1, p0, pk, m0, mk);
-#endif // defined(__AVX2__) || defined(__AVX__)
+        // Runtime dispatch can select 32 starts in a baseline x86 build.
+        const unsigned lo = _scan16_anchors_sse2_inline(
+            base, base_kminus1, p0, pk, m0, mk);
+        const unsigned hi = _scan16_anchors_sse2_inline(
+            base + 16, base_kminus1 + 16, p0, pk, m0, mk);
+        return lo | (hi << 16);
+#endif // defined(__AVX2__)
 #else
     (void)base;
     (void)base_kminus1;
@@ -234,16 +238,14 @@ extern "C"
 #endif // defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     }
 
-#if defined(__ARM_NEON) || defined(__aarch64__)
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
     // ----- NEON 16B movemask -----
     static inline unsigned _neon_movemask_u8(uint8x16_t in)
     {
-        static const uint8_t __attribute__((aligned(16))) bit_tbl[16] =
+        static const uint8_t bit_tbl[16] =
             {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-        // Keep only MSBs of each lane
-        uint8x16_t msb = vshrq_n_u8(in, 7);
-        // Multiply by distinct bit-weights
-        uint8x16_t weighted = vandq_u8(msb, vld1q_u8(bit_tbl));
+        // Comparison lanes are 0xff or 0x00. Preserve each lane's weight.
+        uint8x16_t weighted = vandq_u8(in, vld1q_u8(bit_tbl));
         // Horizontal pairwise adds to two bytes: [lo8_bits_sum, hi8_bits_sum]
         uint8x8_t sum = vpadd_u8(vget_low_u8(weighted), vget_high_u8(weighted));
         sum = vpadd_u8(sum, sum);
@@ -307,7 +309,7 @@ static inline unsigned _scan16_anchors_inline(const unsigned char *base,
     (void)mk;
     return 0u;
 }
-#endif // defined(__ARM_NEON) || defined(__aarch64__)
+#endif // defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
 
 #ifdef __cplusplus
 } // extern "C"

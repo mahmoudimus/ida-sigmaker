@@ -231,7 +231,22 @@ class _Speedups:
                     diagnostic=f"the loaded extension is missing required callable {name}",
                     path=path,
                 )
-        return cls(module=typing.cast(_SpeedupsModule, module), path=path)
+        native = typing.cast(_SpeedupsModule, module)
+        # Pre-#103 builds advertise API 1 but can skip NEON lanes or the
+        # upper half of an AVX2 block. Probe default dispatch at startup.
+        try:
+            signature = native.Signature("AB CD")
+            for first in (3, 20):
+                data = bytes(first) + b"\xab\xcd" + bytes(3) + b"\xab\xcd" + bytes(64)
+                hit = native.scan_bytes(memoryview(data), signature)
+                if hit != first:
+                    raise ValueError(f"expected offset {first}, got {hit}")
+        except Exception as exc:
+            return cls(
+                diagnostic=f"SIMD first-match check failed ({exc}). Update or rebuild the extension",
+                path=path,
+            )
+        return cls(module=native, path=path)
 
     @classmethod
     def configure(cls, module: object) -> bool:

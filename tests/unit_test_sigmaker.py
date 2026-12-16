@@ -105,8 +105,9 @@ def _without_speedups():
 
 @contextlib.contextmanager
 def _with_test_speedups(**changes):
+    # Individual kernel doubles need not implement a complete scanner.
     module = _test_speedups_module(**changes)
-    with sigmaker._Speedups.use(sigmaker._Speedups.from_module(module)):
+    with sigmaker._Speedups.use(sigmaker._Speedups(module=module)):
         yield module
 
 
@@ -971,6 +972,22 @@ class TestSimdScanBytes(CoveredUnitTest):
             self.assertEqual(_speedups_scan_bytes(data, sig), 11)
             self.assertEqual(_speedups_scan_bytes(memoryview(data)[12:], sig), 14)
             self.assertEqual(_speedups_scan_bytes(memoryview(data)[27:], sig), -1)
+
+    def test_dense_matches_include_every_overlapping_start(self):
+        data = memoryview(
+            bytes.fromhex("02 01 01 00 01 00 01 01 00 01 00 02 00 01 00 00 02 00")
+        )
+        for pattern, expected in (
+            ("00 01 00", [3, 8, 12]),
+            ("00 ?? 00", [3, 8, 10, 12, 15]),
+        ):
+            sig = _speedups_signature(pattern)
+            offsets = []
+            start = 0
+            while (hit := _speedups_scan_bytes(data[start:], sig)) >= 0:
+                offsets.append(start + hit)
+                start += hit + 1
+            self.assertEqual(offsets, expected)
 
     def test_scan_every_vector_lane_and_tail(self):
         # In a baseline x86 build, runtime AVX2 dispatch still owes 32 lanes.
@@ -5476,7 +5493,27 @@ class TestSpeedupsCompatibility(CoveredUnitTest):
 
     @staticmethod
     def _module(**changes):
+        changes.setdefault("Signature", bytes.fromhex)
+        changes.setdefault("scan_bytes", lambda data, sig: bytes(data).find(sig))
         return _test_speedups_module(**changes)
+
+    def test_later_match_disables_api_compatible_extension(self):
+        for lane in (3, 20):
+            def skip_first(data, sig, lane=lane):
+                first = bytes(data).find(sig)
+                return bytes(data).find(sig, first + 1) if first == lane else first
+
+            module = self._module(scan_bytes=skip_first, __file__="old.so")
+            self.assertFalse(sigmaker._Speedups.configure(module))
+            state = sigmaker._Speedups.current()
+            self.assertFalse(state.available)
+            self.assertEqual(str(state.path), "old.so")
+            self.assertIn("first-match", state.diagnostic)
+
+    def test_scan_exception_disables_extension(self):
+        module = self._module(scan_bytes=MagicMock(side_effect=ValueError("bad scan")))
+        self.assertFalse(sigmaker._Speedups.configure(module))
+        self.assertIn("first-match", sigmaker._Speedups.current().diagnostic)
 
     def test_compatible_extension_enables_simd(self):
         module = self._module()
@@ -5498,11 +5535,13 @@ class TestSpeedupsCompatibility(CoveredUnitTest):
 
     def test_find_all_offsets_uses_configured_backend_implicitly(self):
         scan_bytes = MagicMock(return_value=-1)
-        module = self._module(scan_bytes=scan_bytes)
+        module = self._module()
         buffer = MagicMock()
         buffer.data.return_value = memoryview(bytearray(b"\x90"))
 
         self.assertTrue(sigmaker._Speedups.configure(module))
+        module.Signature = _TestSpeedupSignature
+        module.scan_bytes = scan_bytes
         offsets, returned = sigmaker.SignatureSearcher.find_all_offsets(
             "90", buf=buffer
         )
@@ -5511,7 +5550,7 @@ class TestSpeedupsCompatibility(CoveredUnitTest):
         self.assertIs(returned, buffer)
         scan_bytes.assert_called_once()
 
-    def test_markerless_legacy_extension_uses_structural_validation(self):
+    def test_markerless_legacy_extension_passes_validation(self):
         module = self._module()
         del module.SPEEDUPS_API_MIN
         del module.SPEEDUPS_API_MAX

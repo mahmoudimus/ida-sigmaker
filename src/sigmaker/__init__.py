@@ -1270,7 +1270,6 @@ class InMemorySettingsStore:
 
 
 _SETTINGS_REGISTRY_VALUE = "SigMakerSettings.v1"
-_MIGRATION_NOTICE_VALUE = "SigMakerSettings.v1.notice_shown"
 
 
 @dataclasses.dataclass
@@ -6299,7 +6298,7 @@ class SigMakerContent:
         rows = W.QVBoxLayout(self._rows)
         rows.setContentsMargins(0, 0, 0, 0)
         self._status_label = self._label(
-            "Ctrl-Alt-S   Generate and copy a signature at the cursor.\n"
+            "Ctrl-Alt-S   Open SigMaker.\n"
             "Ctrl-Alt-F   Search for a signature.\n\n"
             "Use the button menu for functions, references or a selection."
         )
@@ -7599,12 +7598,9 @@ class SigMakerPlugin(idaapi.plugin_t):
 
     flags = idaapi.PLUGIN_KEEP
     comment = f"{PLUGIN_NAME} v{PLUGIN_VERSION} for IDA Pro by {PLUGIN_AUTHOR}"
-    help = (
-        "Ctrl-Alt-S creates a signature at the cursor; right-click for the "
-        "SigMaker menu."
-    )
+    help = "Ctrl-Alt-S opens SigMaker. Ctrl-Alt-F opens signature search."
     wanted_name = PLUGIN_NAME
-    wanted_hotkey = ""
+    wanted_hotkey = "Ctrl-Alt-S"
 
     ACTION_CREATE_CURSOR: str = "pysigmaker:create_cursor"
     ACTION_CREATE_FUNCTION: str = "pysigmaker:create_function"
@@ -7673,7 +7669,6 @@ class SigMakerPlugin(idaapi.plugin_t):
                 predicate=_PseudocodeView.function_popup_predicate,
             ),
         )
-        self._maybe_show_migration_notice()
         return idaapi.PLUGIN_KEEP
 
     def _init_hooks(self, *hooks) -> typing.Tuple[idaapi.UI_Hooks, ...]:
@@ -7691,7 +7686,7 @@ class SigMakerPlugin(idaapi.plugin_t):
             (
                 self.ACTION_CREATE_CURSOR,
                 "Signature at cursor",
-                "Ctrl-Alt-S",
+                None,
                 "Create a unique signature for the current address.",
                 self._action_create_cursor,
                 False,
@@ -7957,20 +7952,6 @@ class SigMakerPlugin(idaapi.plugin_t):
             if label == _FORMAT_LABELS[cfg.output_format]:
                 continue
             idaapi.msg(f"  {label}: {text}\n")
-
-    def _maybe_show_migration_notice(self) -> None:
-        try:
-            if ida_registry.reg_read_string(_MIGRATION_NOTICE_VALUE):
-                return
-        except Exception:
-            return
-        idaapi.msg(
-            "SigMaker: Ctrl-Alt-S now creates a signature at the cursor "
-            "directly. Right-click > SigMaker for all actions, or "
-            "Edit > Plugins > Signature Maker for the SigMaker window.\n"
-        )
-        with contextlib.suppress(Exception):
-            ida_registry.reg_write_string(_MIGRATION_NOTICE_VALUE, "1")
 
     def _run_with_ui(self, fn, cfg: SigMakerConfig) -> None:
         """Install interactive UI services and normalize error reporting."""

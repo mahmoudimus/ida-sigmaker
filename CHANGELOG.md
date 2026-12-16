@@ -6,7 +6,7 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 ### Changed
 
-- **Ctrl-Alt-S now generates and copies a signature immediately.** To open the floating editor, choose **Edit → Plugins → Signature Maker (py)** or **SigMaker → Show SigMaker** in the disassembly context menu. **Ctrl-Alt-F** opens Search. The Create menu keeps cursor, function, xref and selection actions together. Settings persist across sessions.
+- **Ctrl-Alt-S** opens or focuses SigMaker. **Ctrl-Alt-F** opens Search. Assign a shortcut to **Signature at cursor** in IDA to generate and copy in one step. The Create menu keeps cursor, function, xref and selection actions together. Settings persist across sessions.
 - Inspect one output format at a time and switch formats without rerunning generation. Search keeps its own results. Recent signatures remain available during the session.
 
 ### Added

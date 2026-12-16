@@ -9487,13 +9487,28 @@ class TestPluginWindow(CoveredUnitTest):
             plugin._publish_to_panel(partial, settings)
         self.assertEqual(plugin._recent.entries(), [(0x1234, "AB")])
 
+    def test_default_shortcuts_open_without_generating(self):
+        plugin = sigmaker.SigMakerPlugin()
+        keys = {name: key for name, _, key, *_ in plugin._action_specs()}
+        self.assertEqual(plugin.wanted_hotkey, "Ctrl-Alt-S")
+        self.assertNotIn("Ctrl-Alt-S", keys.values())
+        self.assertIsNone(keys[plugin.ACTION_SHOW])
+        self.assertIsNone(keys[plugin.ACTION_CREATE_CURSOR])
+        self.assertEqual(keys[plugin.ACTION_SEARCH], "Ctrl-Alt-F")
+        with patch.object(plugin, "_action_show") as show, patch.object(
+            plugin, "_action_create_cursor"
+        ) as create:
+            plugin.run(0)
+        show.assert_called_once_with()
+        create.assert_not_called()
+
     def test_disassembly_menu_order_and_cross_build_gate(self):
         plugin = sigmaker.SigMakerPlugin()
         with patch.object(sigmaker._Speedups, "show_remediation"), patch.object(
             sigmaker, "RegistrySettingsStore", sigmaker.InMemorySettingsStore
         ), patch.object(plugin, "_register_actions"), patch.object(
-            plugin, "_maybe_show_migration_notice"
-        ), patch.object(plugin, "_init_hooks", side_effect=lambda *hooks: hooks):
+            plugin, "_init_hooks", side_effect=lambda *hooks: hooks
+        ):
             plugin.init()
         names = (
             "create_cursor", "create_function", "create_xrefs", "copy_selection",

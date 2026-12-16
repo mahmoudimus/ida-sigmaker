@@ -178,12 +178,16 @@ Sigmaker lets you create unique patterns to track important parts of a program, 
 
 ## Usage
 
-In the disassembly view, place the cursor on an instruction and press
-**Ctrl-Alt-S**. SigMaker generates a unique signature immediately, prints it
-in IDA's Output window and copies your preferred format to the clipboard.
+Press **Ctrl-Alt-S** or choose **Edit → Plugins → Signature Maker (py)** to
+open or focus SigMaker. Opening the window leaves the clipboard unchanged.
 
-Open **Edit → Plugins → Signature Maker (py)** to inspect results in a floating
-window. On **Create**, the arrow beside the main button opens **At cursor**,
+For one-step generation, choose **SigMaker → Signature at cursor** in the
+disassembly context menu. This prints the result in IDA's Output window and
+copies your preferred format. To assign your own shortcut, find **Signature
+at cursor** (`pysigmaker:create_cursor`) in IDA's shortcut editor. It has no
+default binding.
+
+On **Create**, the arrow beside the main button opens **At cursor**,
 **In function** (the shortest unique signature in the current function),
 **From xrefs** and **Copy selection**. You can also use the SigMaker submenu
 in the disassembly view. The main button follows the current context. An
@@ -212,7 +216,7 @@ page through large selections without changing which bytes are copied.
 
 Changes affect only the working signature. Choose an output format and click
 **Copy** to put the full edited text on the clipboard. **Recent** keeps the
-original generated signatures, including results from **Ctrl-Alt-S** while
+original generated signatures, including results from **Signature at cursor** while
 the window was closed.
 
 After an edit, the quick check stops at the second match. **2+ matches**
@@ -263,7 +267,10 @@ best exact run is very common can be substantially slower without SIMD.
 Choose **Settings…** in the floating window to set your preferred clipboard
 format, operand wildcard rules, default segment scope, signature length limits
 and prompts. Use **Operand types…** to choose which operand types SigMaker can
-wildcard. SigMaker saves these preferences across sessions.
+wildcard. SigMaker saves preferences, including **Show operands**, as JSON
+in IDA's registry under `SigMakerSettings.v1`. These preferences apply across
+IDA databases. **Recent** keeps up to ten signatures in memory for the current
+session. SigMaker does not create or require a SQLite database.
 
 ## Performance
 

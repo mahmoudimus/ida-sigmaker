@@ -43,6 +43,42 @@ jobs:
                     -o /tmp/plugin-repository-v1.json
                   /tmp/hcli plugin --repo /tmp/plugin-repository-v1.json lint .
 
+    offscreen-ui:
+        runs-on: ubuntu-24.04
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - package: PySide6-Essentials
+                      binding: PySide6
+                    - package: PyQt5
+                      binding: PyQt5
+        env:
+            QT_QPA_PLATFORM: offscreen
+            PYTHONPATH: src
+        steps:
+            - uses: actions/checkout@v5
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-python@v5
+              with:
+                  python-version: "3.11"
+            - name: Install isolated Qt binding
+              run: |
+                  python -m venv "$RUNNER_TEMP/qt"
+                  echo "$RUNNER_TEMP/qt/bin" >> "$GITHUB_PATH"
+                  "$RUNNER_TEMP/qt/bin/python" -m pip install "${{ matrix.package }}"
+            - name: Verify both test modules loaded the selected binding
+              run: |
+                  python - <<'PY'
+                  from ${{ matrix.binding }}.QtWidgets import QApplication
+                  from tests import unit_test_qt, unit_test_editor
+                  if unit_test_qt.QApplication is not QApplication or unit_test_editor.W.QApplication is not QApplication:
+                      raise SystemExit("Unexpected or missing Qt binding")
+                  PY
+            - name: Test instruction groups, windows and editor
+              run: python -m unittest tests.unit_test_instruction_groups tests.unit_test_qt tests.unit_test_editor
+
     unit-tests:
         runs-on: ubuntu-24.04
         permissions:

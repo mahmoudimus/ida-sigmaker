@@ -6697,7 +6697,7 @@ def _instruction_groups(address: int | None, length: int) -> list[_InstructionGr
 
 
 class SigMakerContent:
-    """Shared Create and Search pages for the floating dialogs."""
+    """Shared Create, Search and Project pages for the floating dialogs."""
 
     def __init__(self, plugin: "SigMakerPlugin", search_only: bool = False) -> None:
         self._plugin = plugin
@@ -6733,6 +6733,10 @@ class SigMakerContent:
             search.setSizePolicy(W.QSizePolicy.Policy.Preferred, W.QSizePolicy.Policy.Ignored)
             self._tabs.addTab(create, "Create")
             self._tabs.addTab(search, "Search")
+            project = W.QWidget()
+            project.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Ignored)
+            self._tabs.addTab(project, "Project")
+            self._project_page = _ProjectPage(self, project)
             settings = W.QToolButton()
             settings.setText("Settings…")
             simd = "SIMD" if SIMD_SPEEDUP_AVAILABLE else "no SIMD"
@@ -6839,6 +6843,8 @@ class SigMakerContent:
             def eventFilter(inner, obj, event):
                 if event.type() in (C.QEvent.Type.WindowActivate, C.QEvent.Type.FocusIn):
                     self._update_context()
+                    if self._tabs.currentIndex() == 2:
+                        self._project_page.open()
                 return False
 
         self._activation = ActivationFilter(self._tabs)
@@ -6956,6 +6962,14 @@ class SigMakerContent:
         self._tabs.widget(1).setSizePolicy(
             policy.Preferred, policy.Preferred if index == 1 else policy.Ignored
         )
+        self._tabs.widget(2).setSizePolicy(
+            policy.Preferred if index == 2 else policy.Ignored,
+            policy.Preferred if index == 2 else policy.Ignored,
+        )
+        if index == 2:
+            window = self._tabs.window()
+            window.resize(max(window.width(), 680), max(window.height(), 450))
+            self._project_page.open()
         if index == 1:
             window = self._tabs.window()
             if window.height() < 350:
@@ -7161,6 +7175,518 @@ class SigMakerContent:
             self._editor.stop()
 
 
+class _ProjectPage:
+    """Session, import preview and explicit rename review in the Project tab."""
+
+    def __init__(self, host, widget):
+        W, _, C = host._qt
+        self.host = host
+        self.widget = widget
+        self.project = self.incoming = self.stop = None
+        self.rows = []
+        self.key = None
+        self.saved = self.reviewing = False
+        self.timer = C.QTimer(widget)
+        self.timer.timeout.connect(self.poll)
+        widget.destroyed.connect(self.abort)
+        layout = W.QVBoxLayout(widget)
+
+        def bar():
+            line = W.QHBoxLayout()
+            layout.addLayout(line)
+            return line
+
+        def action(line, label, callback):
+            button = host._button(label, lambda: self.run(callback))
+            line.addWidget(button)
+            return button
+
+        self.title = host._label("")
+        font = self.title.font()
+        font.setBold(True)
+        self.title.setFont(font)
+        layout.addWidget(self.title)
+        self.empty = host._label(
+            "Bring signatures forward from a previous build or start with a named table."
+        )
+        layout.addWidget(self.empty)
+        line = bar()
+        self.from_db = action(line, "Import from another IDB…", self.choose_idb)
+        self.from_json = action(line, "Import JSON…", self.choose_json)
+        self.table = action(line, "Named table…", self.edit_table)
+        self.toolbar = line
+        self.choices = W.QWidget()
+        self.grid = W.QGridLayout(self.choices)
+        self.grid.setContentsMargins(0, 4, 0, 4)
+        self.grid.setVerticalSpacing(16)
+        self.grid.setColumnStretch(0, 1)
+        for i, (heading, detail) in enumerate(
+            (
+                (
+                    "Previous IDA database",
+                    "Read a saved project from a temporary copy of a trusted IDB.",
+                ),
+                ("Portable project", "Review signatures from a SigMaker JSON export."),
+                (
+                    "New session",
+                    "Paste a table of names and patterns to start a project.",
+                ),
+            )
+        ):
+            group = W.QVBoxLayout()
+            label = host._label(heading)
+            label.setFont(font)
+            group.addWidget(label)
+            group.addWidget(host._label(detail))
+            self.grid.addLayout(group, i, 0)
+        layout.addWidget(self.choices)
+        self.unavailable = host._label("IDALib unavailable. Use a JSON export instead.")
+        layout.addWidget(self.unavailable)
+        line = bar()
+        self.filter = W.QComboBox()
+        self.filter.currentIndexChanged.connect(self.filter_rows)
+        line.addWidget(self.filter)
+        line.addStretch()
+        self.resolve = action(line, "Resolve all", self.refresh)
+        self.tree = W.QTreeWidget()
+        self.tree.setRootIsDecorated(False)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setHeaderLabels(
+            ["Signature", "Address", "Current name", "Match", "Decision"]
+        )
+        self.tree.currentItemChanged.connect(self.detail)
+        self.tree.itemChanged.connect(self.count)
+        layout.addWidget(self.tree, 1)
+        self.pattern = W.QLineEdit()
+        self.pattern.setReadOnly(True)
+        self.pattern.setFont(host._mono)
+        layout.addWidget(self.pattern)
+        self.override = W.QCheckBox(
+            "Allow replacing existing user names (select each separately)"
+        )
+        self.override.toggled.connect(self.permissions)
+        layout.addWidget(self.override)
+        self.progress = W.QProgressBar()
+        self.progress.setRange(0, 0)
+        layout.addWidget(self.progress)
+        self.gap = W.QWidget()
+        layout.addWidget(self.gap, 1)
+        self.note = host._label("")
+        layout.addWidget(self.note)
+        line = bar()
+        self.cancel = action(line, "Cancel", self.dismiss)
+        self.save = action(line, "Save to IDB", self.persist)
+        self.export = action(line, "Export JSON…", self.export_json)
+        line.addStretch()
+        self.review = action(line, "Review renames…", self.start_review)
+        self.accept = action(line, "Import into session", self.commit_import)
+        self.script = action(line, "Preview IDAPython…", self.export_script)
+        self.apply = action(line, "Apply", self.rename)
+
+    def run(self, fn):
+        try:
+            if self.key != self.database():
+                self.open()
+                return
+            fn()
+        except Exception as exc:
+            self.note.setText(str(exc))
+
+    @staticmethod
+    def database():
+        return (_project_idb_path(), *_project_context())
+
+    def open(self):
+        try:
+            key = self.database()
+            if key == self.key:
+                return
+            self.abort()
+            self.key = key
+            self.reviewing = self.saved = False
+            self.incoming = self.project = None
+            session = vars(self.host._plugin).get("_project_session")
+            if session and session[0] == key:
+                _, self.project, self.saved, self.rows = session
+                self.render()
+            else:
+                self.host._plugin._project_session = None
+                self.rows = []
+                try:
+                    self.project = _load_idb_project()
+                    self.saved = self.project is not None
+                    self.refresh()
+                except Exception as exc:
+                    self.render()
+                    self.note.setText(f"Could not load saved signatures. {exc}")
+        except Exception as exc:
+            self.key = None
+            self.abort()
+            self.tree.clear()
+            self.note.setText(str(exc))
+
+    def set_project(self, project, saved=False, *, resolved=False):
+        if not resolved:
+            self.rows = _resolve_project(project)
+        self.project = project
+        self.saved = saved
+        self.incoming = None
+        self.render()
+
+    def refresh(self):
+        current = self.incoming or self.project
+        self.rows = _resolve_project(current) if current else []
+        self.render()
+
+    @staticmethod
+    def short(name):
+        return re.sub(r" \([0-9a-f]{32}\)$", "", name)
+
+    def render(self):
+        W, _, C = self.host._qt
+        current = self.incoming or self.project
+        busy = self.stop is not None
+        home = not (busy or self.reviewing or self.incoming)
+        populated = current is not None and not busy
+        _, source, arch = self.key
+        build = self.short(source)
+        if home:
+            self.host._plugin._project_session = (
+                self.key,
+                self.project,
+                self.saved,
+                self.rows,
+            )
+        if busy:
+            title = "Reading project"
+            message = "Reading a temporary copy…"
+        elif self.incoming:
+            title = f"Review import · {self.short(current.name)} · {self.short(current.source)} ({current.architecture}) → {build} ({arch})"
+            ready = sum(row.eligible(False) for row in self.rows)
+            message = f"{ready} of {len(self.rows)} ready for rename review. Import replaces the session only. Save to this IDB separately."
+        elif self.reviewing:
+            title = f"Rename preview · {build}"
+            message = "Only unique, conflict-free matches can be renamed."
+        else:
+            title = f"{self.short(current.name) if current else 'No project saved in this IDB'} · {build} · {arch}"
+            message = (
+                "Saved in this IDB."
+                if self.saved
+                else "Session only. Closing this IDB clears the working copy."
+            )
+        self.title.setToolTip(f"{current.source} → {source}" if current else source)
+        self.title.setText(title)
+        self.note.setText(message)
+        self.empty.setVisible(home and not current)
+        self.choices.setVisible(home and not current)
+        self.gap.setVisible(not populated)
+        if home and not current:
+            self.note.setText("Review matches before saving anything to this database.")
+        for i, button in enumerate((self.from_db, self.from_json, self.table)):
+            if home and not current:
+                if self.grid.indexOf(button) < 0:
+                    self.grid.addWidget(button, i, 1)
+            elif self.toolbar.indexOf(button) < 0:
+                self.toolbar.addWidget(button)
+            button.setVisible(home)
+        available = home and bool(_project_python())
+        self.from_db.setEnabled(available)
+        self.unavailable.setVisible(home and not available)
+        for button in (self.save, self.export, self.review):
+            button.setVisible(home and populated)
+        self.resolve.setVisible(populated and not self.reviewing)
+        self.filter.setVisible(populated and not self.reviewing)
+        self.tree.setVisible(populated)
+        self.pattern.setVisible(populated)
+        self.progress.setVisible(busy)
+        self.cancel.setVisible(not home)
+        self.cancel.setText("Cancel import" if busy else "Cancel")
+        self.accept.setVisible(self.incoming is not None)
+        for button in (self.script, self.apply, self.override):
+            button.setVisible(self.reviewing)
+        self.tree.clear()
+        self.tree.setHeaderLabel("Proposed name" if self.reviewing else "Signature")
+        self.override.setChecked(False)
+        self.tree.blockSignals(True)
+        for row in self.rows:
+            address = hex(row.matches[0]) if len(row.matches) == 1 else "—"
+            item = W.QTreeWidgetItem(
+                self.tree,
+                [
+                    row.entry.name,
+                    address,
+                    row.current_name,
+                    row.status,
+                    row.reason,
+                ],
+            )
+            for col in range(5):
+                item.setToolTip(col, item.text(col))
+            if self.reviewing:
+                item.setCheckState(
+                    0,
+                    C.Qt.CheckState.Checked
+                    if row.eligible(False)
+                    else C.Qt.CheckState.Unchecked,
+                )
+        self.tree.blockSignals(False)
+        for col in range(5):
+            self.tree.resizeColumnToContents(col)
+            self.tree.setColumnWidth(col, min(self.tree.columnWidth(col) + 10, 245))
+        self.filter.blockSignals(True)
+        self.filter.clear()
+        self.filter.addItem(f"All ({len(self.rows)})", "")
+        for status in ("Unique", "Ambiguous", "Missing", "Invalid"):
+            count = sum(r.status == status for r in self.rows)
+            if count:
+                self.filter.addItem(f"{status} ({count})", status)
+        self.filter.blockSignals(False)
+        self.filter_rows()
+        if self.reviewing:
+            self.permissions()
+
+    def filter_rows(self):
+        status = self.filter.currentData()
+        first = None
+        for i, row in enumerate(self.rows):
+            item = self.tree.topLevelItem(i)
+            hidden = bool(status and row.status != status)
+            item.setHidden(hidden)
+            if first is None and not hidden:
+                first = item
+        self.tree.setCurrentItem(first)
+
+    def detail(self, item, previous):
+        index = self.tree.indexOfTopLevelItem(item)
+        self.pattern.setText(self.rows[index].entry.pattern if index >= 0 else "")
+        self.pattern.setCursorPosition(0)
+
+    def preview(self, project):
+        rows = _resolve_project(project)
+        self.incoming = project
+        self.rows = rows
+        self.render()
+
+    def commit_import(self):
+        self.set_project(self.incoming, resolved=True)
+
+    def dismiss(self):
+        self.abort()
+        self.reviewing = False
+        self.incoming = None
+        session = vars(self.host._plugin).get("_project_session")
+        self.rows = session[3] if session and session[0] == self.key else []
+        self.render()
+
+    def add_signature(self):
+        editor = self.host._editor
+        pattern = format(editor._signature, "ida")
+        name, ok = self.host._qt[0].QInputDialog.getText(
+            self.widget, "Add to project", "Signature name"
+        )
+        if ok and name.strip():
+            self.host._tabs.setCurrentIndex(2)
+            self.run(lambda: self.append(name.strip(), pattern))
+
+    def append(self, name, pattern):
+        if not _PROJECT_NAME.fullmatch(name):
+            raise ValueError(
+                "Use a name like ParseHeader, with letters, digits and underscores."
+            )
+        _, build, arch = self.key
+        entries = self.project.entries if self.project else ()
+        title = self.project.name if self.project else self.short(build)
+        entry = _ProjectEntry(name, pattern)
+        updated = _SignatureProject(title, build, arch, (*entries, entry))
+        updated.to_bytes()
+        self.abort()
+        self.reviewing = False
+        self.set_project(updated)
+
+    def edit_table(self):
+        text, ok = self.host._qt[0].QInputDialog.getMultiLineText(
+            self.widget,
+            "Named signature table",
+            "One per line, e.g. ParseHeader = 48 8B ? 90",
+            self.project.table() if self.project else "",
+        )
+        if ok:
+            self.preview(_SignatureProject.from_table(text))
+
+    def choose_json(self):
+        path, _ = self.host._qt[0].QFileDialog.getOpenFileName(
+            self.widget, "Import project", "", "SigMaker JSON (*.json)"
+        )
+        if path:
+            self.preview(_load_json_project(path))
+
+    def choose_idb(self):
+        path, _ = self.host._qt[0].QFileDialog.getOpenFileName(
+            self.widget,
+            "Choose a trusted IDB to read from a temporary copy",
+            "",
+            "IDA database (*.i64)",
+        )
+        if path:
+            if os.path.samefile(path, self.key[0]):
+                raise ValueError("Choose a different database.")
+            self.read_idb(path)
+
+    def read_idb(self, path):
+        import queue
+        import threading
+
+        stop = self.stop = threading.Event()
+        events = self.events = queue.SimpleQueue()
+
+        def read():
+            try:
+                result = _import_idb_project(path, stop.is_set, events.put)
+            except Exception as exc:
+                result = exc
+            events.put(result)
+
+        self.render()
+        threading.Thread(target=read, daemon=True).start()
+        self.timer.start(80)
+
+    def abort(self):
+        if self.stop is not None:
+            self.stop.set()
+            self.stop = None
+            self.timer.stop()
+
+    def poll(self):
+        try:
+            self.drain_events()
+        except Exception as exc:
+            self.abort()
+            self.note.setText(str(exc))
+
+    def drain_events(self):
+        import queue
+
+        if self.key != self.database():
+            self.open()
+            return
+        while self.stop is not None:
+            try:
+                result = self.events.get_nowait()
+            except queue.Empty:
+                return
+            if isinstance(result, str):
+                self.note.setText(result)
+                continue
+            self.abort()
+            self.render()
+            if isinstance(result, Exception):
+                self.note.setText(str(result))
+            else:
+                self.preview(result)
+
+    def snapshot(self):
+        _, build, arch = self.key
+        return _SignatureProject(self.project.name, build, arch, self.project.entries)
+
+    def persist(self):
+        project = self.snapshot()
+        _save_idb_project(project)
+        self.set_project(project, True, resolved=True)
+
+    def export_json(self):
+        path, _ = self.host._qt[0].QFileDialog.getSaveFileName(
+            self.widget, "Export portable project", "signatures.json", "JSON (*.json)"
+        )
+        if path:
+            _save_json_project(path, self.snapshot())
+            self.note.setText(f"Exported to {path}. IDB storage unchanged.")
+
+    def start_review(self):
+        self.rows = _resolve_project(self.project)
+        self.reviewing = True
+        self.render()
+
+    def permissions(self):
+        C = self.host._qt[2]
+        allow = self.override.isChecked()
+        self.tree.blockSignals(True)
+        for i in range(self.tree.topLevelItemCount()):
+            row = self.rows[i]
+            item = self.tree.topLevelItem(i)
+            if not row.eligible(False):
+                item.setCheckState(0, C.Qt.CheckState.Unchecked)
+                item.setText(4, "Replace name" if row.eligible(allow) else row.reason)
+            flag = C.Qt.ItemFlag.ItemIsUserCheckable
+            if row.eligible(allow):
+                item.setFlags(item.flags() | flag)
+            else:
+                item.setFlags(item.flags() & ~flag)
+                item.setData(0, C.Qt.ItemDataRole.CheckStateRole, None)
+            item.setToolTip(4, item.text(4))
+        self.tree.blockSignals(False)
+        self.count()
+
+    def selected(self):
+        return [
+            i
+            for i, row in enumerate(self.rows)
+            if row.eligible(self.override.isChecked())
+            and self.tree.topLevelItem(i).checkState(0)
+            == self.host._qt[2].Qt.CheckState.Checked
+        ]
+
+    def count(self, *_):
+        count = len(self.selected())
+        self.apply.setText(f"Apply {count}")
+        self.apply.setEnabled(bool(count))
+        self.script.setEnabled(bool(count))
+
+    def rename(self):
+        result = _apply_project_renames(
+            self.project, self.rows, self.selected(), self.override.isChecked()
+        )
+        self.reviewing = False
+        self.refresh()
+        self.note.setText(result)
+
+    def export_script(self):
+        W = self.host._qt[0]
+        key = self.key
+        text = _project_script(
+            self.project, self.rows, self.selected(), self.override.isChecked()
+        )
+        dialog = W.QDialog(self.widget)
+        dialog.setWindowTitle("IDAPython preview")
+        layout = W.QVBoxLayout(dialog)
+        code = W.QPlainTextEdit(text)
+        code.setFont(self.host._mono)
+        code.setReadOnly(True)
+        layout.addWidget(code)
+        layout.addWidget(self.host._button("Export script…", dialog.accept))
+        dialog.resize(640, 420)
+        if dialog.exec():
+            path, _ = W.QFileDialog.getSaveFileName(
+                self.widget, "Export script", "rename.py", "Python (*.py)"
+            )
+            if path:
+                if not path.lower().endswith(".py") or os.path.islink(path):
+                    raise ValueError("Choose a Python script (.py) as the destination.")
+                if key != self.database() or text != _project_script(
+                    self.project, self.rows, self.selected(), self.override.isChecked()
+                ):
+                    raise ValueError("Project results changed. Resolve and review again.")
+                output = self.host._qt[2].QSaveFile(path)
+                data = text.encode("utf-8")
+                if (
+                    not output.open(self.host._qt[2].QIODevice.OpenModeFlag.WriteOnly)
+                    or output.write(data) != len(data)
+                    or not output.commit()
+                ):
+                    raise OSError(output.errorString())
+                self.note.setText(f"Exported to {path}.")
+
+
 class _SignatureEditor:
     """Edit a private mask over the original bytes. Only Copy writes the clipboard."""
 
@@ -7270,6 +7796,8 @@ class _SignatureEditor:
             "QPushButton:disabled {background: palette(mid); color: palette(windowText);}"
             "QPushButton:focus, QPushButton:hover {border: 1px solid palette(windowText);}"
         )
+        self.add = self._button("Add to project…", host._project_page.add_signature)
+        actions.addWidget(self.add)
         actions.addWidget(self.find)
         actions.addWidget(self.copy)
         shortcut = getattr(G, "QShortcut", None) or W.QShortcut
@@ -7572,6 +8100,7 @@ class _SignatureEditor:
         )
         self.undo.setEnabled(bool(self._trail))
         self.reset.setEnabled(self._mask != self._initial)
+        self.add.setEnabled(bool(fixed))
         self.copy.setEnabled(bool(fixed))
         self.find.setEnabled(bool(fixed))
         if not fixed:
@@ -7697,6 +8226,7 @@ class SigMakerDialog:
         modal._content.build(dialog)
         dialog.finished.connect(modal._content._search_timer.stop)
         dialog.finished.connect(modal._content._stop_editor)
+        dialog.finished.connect(modal._content._project_page.abort)
         owner = weakref.ref(modal)
         dialog.finished.connect(lambda *_: cls._clear(owner()))
         dialog.destroyed.connect(lambda *_: cls._clear(owner()))

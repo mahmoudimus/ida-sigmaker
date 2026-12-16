@@ -25,6 +25,7 @@ Background reading on [mahmoudimus.com](https://mahmoudimus.com):
 - [Usage](#usage)
   - [Finding XREFs](#finding-xrefs)
   - [Signature searching](#signature-searching)
+  - [Carry names across builds with Project](#carry-names-across-builds-with-project)
   - [Signature Configuration](#signature-configuration)
 - [Performance](#performance)
   - [Benchmarks](#benchmarks)
@@ -261,6 +262,36 @@ the speedup wheel, SigMaker finds the longest exact-byte run with the standard
 library's C-speed byte search and verifies the remaining nibble masks in Python.
 The pattern must therefore contain at least one exact byte, and patterns whose
 best exact run is very common can be substantially slower without SIMD.
+
+### Carry names across builds with Project
+
+1. On **Create**, choose **Add to project…** to name the edited signature.
+   Or open **Project → Named table…** and enter one line per signature,
+   such as `ParseHeader = 48 8B ? 90`. Use letters, digits and underscores
+   for names, starting with a letter or underscore.
+2. **Save to IDB** stores the working project in the open database.
+   **Export JSON…** writes a portable copy without updating the IDB.
+   Unsaved session changes disappear when you close the database.
+3. Open the new build and choose **Import JSON…** or **Import from another IDB…**.
+   Review the matches across the entire open database. **Import into session**
+   replaces the working project and leaves IDB storage and names unchanged.
+   Use **Resolve all** to refresh matches after editing the database.
+4. Choose **Review renames…** and check the proposed addresses. A unique match
+   can still be the wrong function. Duplicate names, conflicting addresses and
+   names already in use block renaming. Replacing user names requires enabling
+   the override and selecting each replacement individually.
+5. **Apply** rechecks the plan before writing names. If IDA rejects a rename,
+   SigMaker stops and reports the count. Earlier changes remain in place.
+   **Preview IDAPython…** lets you export the selected changes as a standalone
+   script for the reviewed input. The script checks the input digest, matches
+   and names before writing. Exporting it runs no renames.
+
+Direct IDB import requires a **closed, trusted `.i64`** with a saved SigMaker
+project. A separate Python process opens a temporary copy using IDALib.
+To select an interpreter, set `SIGMAKER_IDALIB_PYTHON` to the absolute path
+of a Python executable with `idapro` installed before launching IDA.
+Use JSON if IDALib is unavailable. Projects support up to 10,000 entries
+and 4 MiB of JSON.
 
 ### Signature Configuration
 
@@ -644,6 +675,10 @@ for a complete C-style formatter template that emits absolute EAs, RVAs, and
 file offsets while keeping C output out of the built-in format list.
 
 ### Stability contract
+
+Project is opt-in. Importing `sigmaker` and using the existing library APIs
+leave the Project UI, netnodes, interpreter discovery and IDALib helper
+inactive. The public API and default signature generation are unchanged.
 
 If you embed `sigmaker`, you can rely on the following. These guarantees are
 checked before any change to the public surface:

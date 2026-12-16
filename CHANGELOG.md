@@ -11,6 +11,7 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 ### Added
 
+- Carry named signatures across builds with **Project**. Save to the current IDB, exchange JSON or import a saved project from a closed, trusted `.i64` using optional IDALib. Review matches before applying renames or exporting a standalone IDAPython script.
 - Edit wildcards by byte, range or instruction. Compact groups follow IDA's instruction boundaries. Enable **Show operands** for disassembly rows and operand highlighting. Double-click an offset to jump to the source, use **Ctrl+Z** to undo, or **Reset** to restore the generated mask.
 - Live checks report whether an edit still identifies the original address. **Find matches** opens the edited pattern in Search and preserves the original segment for scoped signatures.
 

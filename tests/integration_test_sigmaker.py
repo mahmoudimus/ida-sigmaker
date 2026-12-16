@@ -798,6 +798,46 @@ class OpenedFixtureIntegrationTest(CoveredIntegrationTest):
 class TestProjectRenameFixture(OpenedFixtureIntegrationTest):
     _fixture_parts = ("bin", "test_binary.exe")
 
+    def resolve_in_steps(self, project):
+        steps = sigmaker._project_resolution_steps(project)
+        progress = []
+        while True:
+            try:
+                progress.append(next(steps))
+            except StopIteration as done:
+                self.assertTrue(progress)
+                self.assertTrue(all(isinstance(p, str) and p for p in progress))
+                return done.value
+
+    def test_project_resolution_matches_batch_after_cancellation(self):
+        project = sigmaker._SignatureProject.from_table(
+            "UniqueTarget = 41 57 41 56 41 55 41 54 55\n"
+            "Common = 48 89\n"
+            "Absent = DE AD BE EF 12 34 56 78\n"
+            "Repeated = 41 56 41 55 41 54 55 57 56 53\n"
+            "Repeated = 41 56 41 55 41 54 55 57 56 53\n"
+            "Nibble = 41 55 41 54 55 57 56 53 48 8? EC 58"
+        )
+        expected = sigmaker._resolve_project(project)
+        self.assertEqual(
+            [r.status for r in expected],
+            ["Unique", "Ambiguous", "Missing", "Unique", "Unique", "Unique"],
+        )
+        self.assertGreater(len(expected[1].matches), 2)
+        self.assertEqual(expected[3].reason, "Duplicate name")
+        steps = sigmaker._project_resolution_steps(project)
+        with patch.object(idaapi, "get_bytes", wraps=idaapi.get_bytes) as read:
+            while not read.called:
+                self.assertIsInstance(next(steps), str)
+            steps.close()
+        with self.assertRaises(StopIteration) as stopped:
+            next(steps)
+        self.assertIsNone(stopped.exception.value)
+        self.assertEqual(
+            self.resolve_in_steps(project),
+            [dataclasses.replace(r, matches=r.matches[:2]) for r in expected],
+        )
+
     def test_export_and_apply_in_disposable_database(self):
         pattern = "41 57 41 56 41 55 41 54 55"
         project = sigmaker._SignatureProject.from_table(f"ReviewedExport = {pattern}")
@@ -813,7 +853,8 @@ class TestProjectRenameFixture(OpenedFixtureIntegrationTest):
         project = sigmaker._SignatureProject.from_table(f"ReviewedApply = {pattern}")
         rows = sigmaker._resolve_project(project)
         self.assertFalse(rows[0].eligible(False))
-        sigmaker._apply_project_renames(project, rows, [0], True)
+        verified = self.resolve_in_steps(project)
+        sigmaker._apply_project_renames(project, rows, [0], True, verified_rows=verified)
         self.assertEqual(idaapi.get_name(ea), "ReviewedApply")
 
 

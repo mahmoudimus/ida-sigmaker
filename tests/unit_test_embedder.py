@@ -58,16 +58,30 @@ def embedded(*, stripped=False, probe=False):
             for target in (
                 "builtins.open",
                 "io.open",
+                "threading.Thread.start",
                 "subprocess.Popen",
                 "os.replace",
                 "tempfile.mkdtemp",
             )
         ]
         exec(compile(source, module.__file__, "exec"), vars(module))
+        project_hooks = {}
+        for name in (
+            "_ProjectPage",
+            "_project_resolution_steps",
+            "_ProjectScan",
+            "_project_worker_types",
+        ):
+            if hasattr(module, name):
+                project_hooks[name] = stack.enter_context(patch.object(module, name))
         yield module
+        for name, hook in project_hooks.items():
+            if hook.mock_calls:
+                raise AssertionError(f"Library calls activated {name}")
         forbidden = {
             "PyQt5",
             "PySide6",
+            "ida_taskr",
             "ida_netnode",
             "idapro",
             "ida_loader",
@@ -87,6 +101,7 @@ def embedded(*, stripped=False, probe=False):
             "hide_wait_box",
             "replace_wait_box",
             "register_action",
+            "register_timer",
             "attach_action_to_menu",
             "netnode",
         ):
@@ -185,11 +200,16 @@ class EmbedderTests(unittest.TestCase):
             "AA BB", name="Alpha", source_line=1
         )
         self.assertEqual(batch.searchers[0], searcher)
+        hits = [sm.Match(ea) for ea in (4, 8, 12, 16)]
+        scan = [(m.address, 0) for m in hits] + [(sm.idaapi.BADADDR, 0)]
+        sm.idaapi.bin_search.side_effect = scan
+        self.assertEqual(searcher.search().matches, hits)
+        sm.idaapi.bin_search.side_effect = scan
         results = batch.search(buf=None, scope_ea=None)
         self.assertIsInstance(results, sm.BatchSearchResults)
         row = results[0]
         self.assertIsInstance(row, sm.SearchResults)
-        self.assertEqual(row.matches, [sm.Match(4)])
+        self.assertEqual(row.matches, hits)
         self.assertTrue(callable(row.file_offset_for_match))
         for attr in (
             "signature_str",

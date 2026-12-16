@@ -286,6 +286,13 @@ best exact run is very common can be substantially slower without SIMD.
    script for the reviewed input. The script checks the input digest, matches
    and names before writing. Exporting it runs no renames.
 
+Project reads small sections of the database on IDA's main thread and scans
+the copied bytes in a Qt worker. No separate Taskr installation is required.
+Choose **Cancel resolution** to discard the pending results and keep the
+previous review. If the database changes during a scan, resolve again.
+Project stops at the second match for each signature and shows **Ambiguous (2+)**.
+Use **Search** to see every matching address.
+
 Direct IDB import requires a **closed, trusted `.i64`** with a saved SigMaker
 project. A separate Python process opens a temporary copy using IDALib.
 To select an interpreter, set `SIGMAKER_IDALIB_PYTHON` to the absolute path

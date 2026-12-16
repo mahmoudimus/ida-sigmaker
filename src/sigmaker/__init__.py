@@ -4972,6 +4972,178 @@ class _ProjectRow:
         )
 
 
+_PROJECT_CHUNK_SIZE = 128 * 1024
+_PROJECT_SNAPSHOT_SIZE = 4 * 1024 * 1024
+
+
+@dataclasses.dataclass(slots=True)
+class _ProjectScan:
+    size: int
+    anchor: bytes
+    offset: int
+    value: int
+    mask: int
+    hits: list[int] = dataclasses.field(default_factory=list)
+    native: _SpeedupsModule | None = None
+    signature: _SimdSignatureProtocol | None = None
+
+    @classmethod
+    def compile(
+        cls, pattern: str, native: _SpeedupsModule | None = None
+    ) -> "_ProjectScan":
+        image, masks = _masked_signature_bytes(pattern)
+        offset, length = _longest_exact_run(masks)
+        return cls(
+            len(image),
+            anchor=image[offset : offset + length],
+            offset=offset,
+            value=int.from_bytes(image, "little"),
+            mask=int.from_bytes(masks, "little"),
+            native=native,
+            signature=native.Signature(pattern) if native is not None else None,
+        )
+
+    def scan(
+        self,
+        data: bytes,
+        base: int,
+        overlap: int,
+    ) -> typing.Iterator[str]:
+        # Only consider matches ending in new bytes. Short patterns may have
+        # already matched entirely inside the longest pattern's carry.
+        start = max(0, overlap - self.size + 1)
+        stop = len(data) - self.size + 1
+        view = memoryview(data)
+        # Limit work even for very long masks with a frequent exact anchor.
+        stride = max(1, 1024 * 1024 // self.size)
+        while start < stop and len(self.hits) < 2:
+            end = min(stop, start + stride)
+            if self.native is not None and self.signature is not None:
+                # Bound even a pathological full-mask verification. Resume
+                # one byte after the first hit to retain overlapping matches.
+                while start < end and len(self.hits) < 2:
+                    hit = self.native.scan_bytes(
+                        view[start : end + self.size - 1], self.signature
+                    )
+                    if hit < 0:
+                        start = end
+                        break
+                    self.hits.append(base + start + hit)
+                    start += hit + 1
+                yield f"Scanning {base + start:#x}"
+                continue
+            for _ in range(1024):
+                idx = data.find(
+                    self.anchor,
+                    start + self.offset,
+                    end + self.offset + len(self.anchor) - 1,
+                )
+                if idx < 0:
+                    start = end
+                    break
+                pos = idx - self.offset
+                start = pos + 1
+                if len(self.anchor) != self.size:
+                    candidate = int.from_bytes(view[pos : pos + self.size], "little")
+                    if candidate & self.mask != self.value:
+                        continue
+                self.hits.append(base + pos)
+                if len(self.hits) == 2:
+                    break
+            if start < stop and len(self.hits) < 2:
+                yield f"Scanning {base + start:#x}"
+
+
+@dataclasses.dataclass(slots=True)
+class _ProjectChunk:
+    """One immutable snapshot and the private scan state lent to its worker."""
+
+    data: bytes
+    address: int
+    overlap: int
+    active: list[_ProjectScan]
+
+    def scan(self) -> typing.Iterator[str]:
+        pending = []
+        for i, scan in enumerate(self.active, 1):
+            yield from scan.scan(self.data, self.address - self.overlap, self.overlap)
+            if len(scan.hits) < 2:
+                pending.append(scan)
+            yield f"Scanning {self.address:#x}, signature {i}/{len(self.active)}"
+        self.active = pending
+
+
+def _project_snapshot(ea: int, end: int, tail: bytes, background: bool) -> bytes:
+    # Amortize dispatch across adjacent reads without pinning the UI to a
+    # large IDA call. Synchronous callers still advance one read at a time.
+    limit = min(end, ea + (_PROJECT_SNAPSHOT_SIZE if background else _PROJECT_CHUNK_SIZE))
+    deadline = time.monotonic() + 0.002
+    blocks = [tail] if tail else []
+    while ea < limit:
+        size = min(limit - ea, _PROJECT_CHUNK_SIZE)
+        chunk = idaapi.get_bytes(ea, size)
+        if chunk is None or len(chunk) != size:
+            raise RuntimeError(f"Cannot read {size} bytes at {ea:#x}")
+        blocks.append(bytes(chunk))
+        ea += size
+        if time.monotonic() >= deadline:
+            break
+    return b"".join(blocks)
+
+
+def _project_resolution_steps(
+    project: _SignatureProject,
+    *,
+    background: bool = False,
+    native: _SpeedupsModule | None = None,
+) -> typing.Generator[str | _ProjectChunk, None, list[_ProjectRow]]:
+    """Advance on the IDA main thread. Closing discards the partial plan."""
+    scans: dict[str, _ProjectScan] = {}
+    ordered: list[_ProjectScan] = []
+    carry = 0
+    for i, entry in enumerate(project.entries, 1):
+        _, pattern = SignatureSearcher._parse_search_signature(entry.pattern)
+        if pattern not in scans:
+            scans[pattern] = _ProjectScan.compile(pattern, native)
+            carry = max(carry, scans[pattern].size - 1)
+        ordered.append(scans[pattern])
+        yield f"Preparing signatures {i}/{len(project.entries)}"
+
+    active = list(scans.values())
+    tail = b""
+    previous_end = None
+    seg = idaapi.get_first_seg() if active else None
+    while seg and active:
+        start, end = int(seg.start_ea), int(seg.end_ea)
+        if end <= start or (previous_end is not None and start < previous_end):
+            raise RuntimeError("Invalid IDA segment order")
+        if start != previous_end:
+            tail = b""
+        ea = start
+        while ea < end:
+            data = _project_snapshot(ea, end, tail, background)
+            work = _ProjectChunk(data, ea, len(tail), active)
+            if background:
+                # The caller must wait for the worker before resuming us.
+                yield work
+            else:
+                yield f"Scanning {ea:#x}"
+                yield from work.scan()
+            active = work.active
+            if not active:
+                break
+            ea += len(data) - len(tail)
+            tail = data[-carry:] if carry else b""
+        previous_end = end
+        seg = idaapi.get_next_seg(start) if active else None
+
+    return (
+        yield from _classify_project(
+            project, ((tuple(scan.hits), "") for scan in ordered)
+        )
+    )
+
+
 def _resolve_project(project: _SignatureProject) -> list[_ProjectRow]:
     if not project.entries:
         return []
@@ -4982,21 +5154,37 @@ def _resolve_project(project: _SignatureProject) -> list[_ProjectRow]:
             for e in project.entries
         ],
     ).search()
+    steps = _classify_project(
+        project, ((tuple(m.address for m in r.matches), r.error) for r in batch.results)
+    )
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def _classify_project(
+    project: _SignatureProject,
+    results: typing.Iterable[tuple[tuple[int, ...], typing.Optional[str]]],
+) -> typing.Generator[str, None, list[_ProjectRow]]:
     names: dict[str, int] = {}
     addresses: dict[int, int] = {}
-    for entry, result in zip(project.entries, batch.results, strict=True):
+    collected = []
+    for entry, (matches, error) in zip(project.entries, results, strict=True):
+        collected.append((entry, matches, error))
         names[entry.name] = names.get(entry.name, 0) + 1
-        if len(result.matches) == 1:
-            ea = result.matches[0].address
+        if len(matches) == 1:
+            ea = matches[0]
             addresses[ea] = addresses.get(ea, 0) + 1
+        yield f"Checking conflicts {len(collected)}/{len(project.entries)}"
 
     target = _project_context()
     rows = []
-    for entry, result in zip(project.entries, batch.results, strict=True):
-        matches = tuple(m.address for m in result.matches)
+    for entry, matches, error in collected:
         current = ""
-        if result.error:
-            status, reason = "Invalid", result.error
+        if error:
+            status, reason = "Invalid", error
         elif not matches:
             status, reason = "Missing", "No matches"
         elif len(matches) > 1:
@@ -5029,6 +5217,7 @@ def _resolve_project(project: _SignatureProject) -> list[_ProjectRow]:
             else:
                 reason = "Ready"
         rows.append(_ProjectRow(entry, matches, current, status, reason, target))
+        yield f"Checking names {len(rows)}/{len(collected)}"
     return rows
 
 
@@ -5037,6 +5226,8 @@ def _reviewed_rows(
     rows: list[_ProjectRow],
     indices: list[int],
     override: bool,
+    *,
+    verified_rows: typing.Optional[list[_ProjectRow]] = None,
 ) -> list[_ProjectRow]:
     if (
         not indices
@@ -5047,7 +5238,9 @@ def _reviewed_rows(
     selected = [rows[i] for i in indices]
     if any(not row.eligible(override) for row in selected):
         raise ValueError("Selection contains blocked renames")
-    if rows != _resolve_project(project):
+    if verified_rows is None:
+        verified_rows = _resolve_project(project)
+    if rows != verified_rows:
         raise ValueError("Project results changed. Resolve and review again.")
     return selected
 
@@ -5057,8 +5250,12 @@ def _apply_project_renames(
     rows: list[_ProjectRow],
     indices: list[int],
     override: bool,
+    *,
+    verified_rows: typing.Optional[list[_ProjectRow]] = None,
 ) -> str:
-    selected = _reviewed_rows(project, rows, indices, override)
+    selected = _reviewed_rows(
+        project, rows, indices, override, verified_rows=verified_rows
+    )
     for count, row in enumerate(selected):
         ea = row.matches[0]
         if not idaapi.set_name(ea, row.entry.name, idaapi.SN_CHECK | idaapi.SN_NOWARN):
@@ -5071,8 +5268,12 @@ def _project_script(
     rows: list[_ProjectRow],
     indices: list[int],
     override: bool,
+    *,
+    verified_rows: typing.Optional[list[_ProjectRow]] = None,
 ) -> str:
-    selected = _reviewed_rows(project, rows, indices, override)
+    selected = _reviewed_rows(
+        project, rows, indices, override, verified_rows=verified_rows
+    )
     digest = idaapi.retrieve_input_file_md5()
     if not isinstance(digest, bytes) or len(digest) != 16:
         raise ValueError("Cannot identify target input file")
@@ -6737,6 +6938,8 @@ class SigMakerContent:
             project.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Ignored)
             self._tabs.addTab(project, "Project")
             self._project_page = _ProjectPage(self, project)
+            if isinstance(container, W.QDialog):
+                container.finished.connect(self._project_page.close)
             settings = W.QToolButton()
             settings.setText("Settings…")
             simd = "SIMD" if SIMD_SPEEDUP_AVAILABLE else "no SIMD"
@@ -6966,6 +7169,8 @@ class SigMakerContent:
             policy.Preferred if index == 2 else policy.Ignored,
             policy.Preferred if index == 2 else policy.Ignored,
         )
+        if index != 2 and self._project_page.busy():
+            self._project_page.dismiss()
         if index == 2:
             window = self._tabs.window()
             window.resize(max(window.width(), 680), max(window.height(), 450))
@@ -7175,6 +7380,52 @@ class SigMakerContent:
             self._editor.stop()
 
 
+def _project_worker_types(C):
+    """Build the Qt bridge lazily so standalone embedders need no Qt."""
+    signal = getattr(C, "Signal", None) or C.pyqtSignal
+    slot = getattr(C, "Slot", None) or C.pyqtSlot
+
+    class Events(C.QObject):
+        update = signal(object, object)
+
+    class Receiver(C.QObject):
+        def __init__(self, page):
+            super().__init__(page.widget)
+            self.page = page
+
+        @slot(object, object)
+        def receive(self, token, result):
+            self.page.worker_update(token, result)
+
+    class Worker(C.QRunnable):
+        def __init__(self, work, token, events):
+            super().__init__()
+            self.work = work
+            self.token = token
+            self.events = events
+
+        def run(self):
+            # No IDA calls or widgets here. Only one chunk is in flight per
+            # job, and only its owner may resume the corresponding generator.
+            if self.token.is_set():
+                return
+            result = None
+            try:
+                deadline = time.monotonic() + 0.1
+                for message in self.work.scan():
+                    if self.token.is_set():
+                        return
+                    if time.monotonic() >= deadline:
+                        self.events.update.emit(self.token, message)
+                        deadline = time.monotonic() + 0.1
+            except Exception as exc:
+                result = exc
+            if not self.token.is_set():
+                self.events.update.emit(self.token, result)
+
+    return Events, Receiver, Worker
+
+
 class _ProjectPage:
     """Session, import preview and explicit rename review in the Project tab."""
 
@@ -7188,7 +7439,18 @@ class _ProjectPage:
         self.saved = self.reviewing = False
         self.timer = C.QTimer(widget)
         self.timer.timeout.connect(self.poll)
-        widget.destroyed.connect(self.abort)
+        Events, Receiver, self.Worker = _project_worker_types(C)
+        self.events_out = Events()
+        self.receiver = Receiver(self)
+        self.events_out.update.connect(
+            self.receiver.receive, C.Qt.ConnectionType.QueuedConnection
+        )
+        self.job = self.token = None
+        self.scanning = False
+        self.outcome = ""
+        self.displayed = None
+        self.closed = False
+        widget.destroyed.connect(self.close)
         layout = W.QVBoxLayout(widget)
 
         def bar():
@@ -7284,7 +7546,12 @@ class _ProjectPage:
         self.script = action(line, "Preview IDAPython…", self.export_script)
         self.apply = action(line, "Apply", self.rename)
 
+    def busy(self):
+        return self.job is not None or self.stop is not None
+
     def run(self, fn):
+        if self.closed or (self.busy() and fn != self.dismiss):
+            return
         try:
             if self.key != self.database():
                 self.open()
@@ -7316,35 +7583,181 @@ class _ProjectPage:
                 try:
                     self.project = _load_idb_project()
                     self.saved = self.project is not None
-                    self.refresh()
+                    self.render()
+                    if self.project:
+                        self.refresh()
                 except Exception as exc:
                     self.render()
                     self.note.setText(f"Could not load saved signatures. {exc}")
         except Exception as exc:
             self.key = None
             self.abort()
+            self.displayed = None
             self.tree.clear()
             self.note.setText(str(exc))
 
-    def set_project(self, project, saved=False, *, resolved=False):
-        if not resolved:
-            self.rows = _resolve_project(project)
-        self.project = project
-        self.saved = saved
-        self.incoming = None
-        self.render()
+    @staticmethod
+    def revision():
+        counter = getattr(idaapi, "inf_get_database_change_count", None)
+        if counter is None:
+            with contextlib.suppress(ImportError):
+                from ida_ida import inf_get_database_change_count as counter
+        return counter() if counter else None
 
-    def refresh(self):
-        current = self.incoming or self.project
-        self.rows = _resolve_project(current) if current else []
-        self.render()
+    def resolving(self, active):
+        # Keep the previous table, filter and checked rows intact until publication.
+        for control, enabled in self.controls:
+            control.setEnabled(enabled and not active)
+        self.progress.setVisible(active)
+        self.cancel.setVisible(active or self.reviewing or self.incoming is not None)
+        self.cancel.setText("Cancel resolution" if active else "Cancel")
+
+    def begin(
+        self, project, complete, *, table=False, review=False, cached=None, outcome=""
+    ):
+        if self.closed or self.job is not None or self.stop is not None:
+            return
+        if self.database() != self.key:
+            self.open()
+            return
+        self.start_revision = self.revision()
+        self.controls = [
+            (control, control.isEnabled())
+            for control in (
+                self.from_db,
+                self.from_json,
+                self.table,
+                self.filter,
+                self.resolve,
+                self.tree,
+                self.override,
+                self.save,
+                self.export,
+                self.review,
+                self.accept,
+                self.script,
+                self.apply,
+            )
+        ]
+        import threading
+
+        # Context-local backends must be captured here, before dispatch.
+        native = _Speedups.current().module
+        if getattr(native, "SCAN_BYTES_RELEASES_GIL", False) is not True:
+            native = None
+        self.token = threading.Event()
+        self.outcome = outcome
+        self.job = self.steps(project, table, review, cached, native)
+        self.complete = complete
+        self.resolving(True)
+        self.note.setText(outcome + "Resolving signatures…")
+        self.timer.start(1)
+
+    def steps(self, project, table, review, cached, native):
+        rows = cached
+        if rows is None:
+            rows = yield from _project_resolution_steps(
+                project, background=True, native=native
+            )
+        if not table:
+            return (rows,)
+        items = []
+        for i, row in enumerate(rows):
+            items.append(self.make_item(row, review))
+            yield f"Preparing results · {i+1} of {len(rows)}"
+        return rows, items
+
+    def worker_update(self, token, result):
+        if self.closed or token is not self.token:
+            return
+        if isinstance(result, str):
+            self.note.setText(self.outcome + result)
+            return
+        self.scanning = False
+        if result is not None:
+            self.failed(result)
+            return
+        self.poll()
+
+    def advance(self):
+        job = self.job
+        if self.key != self.database():
+            self.open()
+            return
+        if self.start_revision != self.revision():
+            raise ValueError("Database changed. Resolve and review again.")
+        # Only preparation, classification and widget creation are batched
+        # on the main thread. Worker completion drives the next IDA read.
+        deadline = time.monotonic() + 0.004
+        for _ in range(64):
+            try:
+                message = next(job)
+            except StopIteration as done:
+                if self.job is not job:
+                    return
+                if (
+                    self.key != self.database()
+                    or self.start_revision != self.revision()
+                ):
+                    raise ValueError("Database changed. Resolve and review again.")
+                complete = self.complete
+                self.abort()
+                complete(*done.value)
+                return
+            if self.job is not job:
+                return
+            if isinstance(message, _ProjectChunk):
+                self.timer.stop()
+                self.scanning = True
+                self.note.setText(self.outcome + f"Scanning {message.address:#x}")
+                worker = self.Worker(message, self.token, self.events_out)
+                self.host._qt[2].QThreadPool.globalInstance().start(worker)
+                return
+            if time.monotonic() >= deadline:
+                break
+        self.note.setText(self.outcome + message)
+        self.timer.start(1)
+
+    def set_project(self, project, saved=False, *, resolved=False):
+        def publish(rows, items):
+            self.rows = rows
+            self.project = project
+            self.saved = saved
+            self.reviewing = False
+            self.incoming = None
+            self.render(items)
+
+        if resolved:
+            publish(self.rows, None)
+        else:
+            self.begin(project, publish, table=True)
+
+    def refresh(self, message="", *, cached=None):
+        def publish(rows, items):
+            self.rows = rows
+            self.render(items)
+            if message:
+                self.note.setText(message)
+
+        self.begin(
+            self.incoming or self.project,
+            publish,
+            table=True,
+            cached=cached,
+            outcome=f"{message} " if message else "",
+        )
 
     @staticmethod
     def short(name):
         return re.sub(r" \([0-9a-f]{32}\)$", "", name)
 
-    def render(self):
-        W, _, C = self.host._qt
+    def render(self, items=None):
+        if items is None and self.rows is not self.displayed and len(self.rows) > 128:
+            # Restoring a session can require thousands of detached Qt items.
+            cached, self.rows = self.rows, []
+            self.render([])
+            self.refresh(cached=cached)
+            return
         current = self.incoming or self.project
         busy = self.stop is not None
         home = not (busy or self.reviewing or self.incoming)
@@ -7405,31 +7818,18 @@ class _ProjectPage:
         self.accept.setVisible(self.incoming is not None)
         for button in (self.script, self.apply, self.override):
             button.setVisible(self.reviewing)
+        if self.rows is self.displayed:
+            return
+        self.displayed = self.rows
         self.tree.clear()
         self.tree.setHeaderLabel("Proposed name" if self.reviewing else "Signature")
+        self.override.blockSignals(True)
         self.override.setChecked(False)
+        self.override.blockSignals(False)
         self.tree.blockSignals(True)
-        for row in self.rows:
-            address = hex(row.matches[0]) if len(row.matches) == 1 else "—"
-            item = W.QTreeWidgetItem(
-                self.tree,
-                [
-                    row.entry.name,
-                    address,
-                    row.current_name,
-                    row.status,
-                    row.reason,
-                ],
-            )
-            for col in range(5):
-                item.setToolTip(col, item.text(col))
-            if self.reviewing:
-                item.setCheckState(
-                    0,
-                    C.Qt.CheckState.Checked
-                    if row.eligible(False)
-                    else C.Qt.CheckState.Unchecked,
-                )
+        if items is None:
+            items = [self.make_item(row, self.reviewing) for row in self.rows]
+        self.tree.addTopLevelItems(items)
         self.tree.blockSignals(False)
         for col in range(5):
             self.tree.resizeColumnToContents(col)
@@ -7442,9 +7842,25 @@ class _ProjectPage:
             if count:
                 self.filter.addItem(f"{status} ({count})", status)
         self.filter.blockSignals(False)
-        self.filter_rows()
+        if self.rows:
+            self.tree.setCurrentItem(self.tree.topLevelItem(0))
         if self.reviewing:
-            self.permissions()
+            self.count()
+
+    def make_item(self, row, review):
+        W, _, C = self.host._qt
+        address = hex(row.matches[0]) if len(row.matches) == 1 else "—"
+        status = "Ambiguous (2+)" if len(row.matches) > 1 else row.status
+        fields = [row.entry.name, address, row.current_name, status, row.reason]
+        item = W.QTreeWidgetItem(fields)
+        for col, text in enumerate(fields):
+            item.setToolTip(col, text)
+        if review:
+            if row.eligible(False):
+                item.setCheckState(0, C.Qt.CheckState.Checked)
+            else:
+                item.setFlags(item.flags() & ~C.Qt.ItemFlag.ItemIsUserCheckable)
+        return item
 
     def filter_rows(self):
         status = self.filter.currentData()
@@ -7463,15 +7879,22 @@ class _ProjectPage:
         self.pattern.setCursorPosition(0)
 
     def preview(self, project):
-        rows = _resolve_project(project)
-        self.incoming = project
-        self.rows = rows
-        self.render()
+        def publish(rows, items):
+            self.incoming = project
+            self.rows = rows
+            self.render(items)
+
+        self.begin(project, publish, table=True)
 
     def commit_import(self):
         self.set_project(self.incoming, resolved=True)
 
     def dismiss(self):
+        if self.job is not None:
+            outcome = self.outcome
+            self.abort()
+            self.note.setText(outcome + "Resolution cancelled.")
+            return
         self.abort()
         self.reviewing = False
         self.incoming = None
@@ -7486,7 +7909,15 @@ class _ProjectPage:
             self.widget, "Add to project", "Signature name"
         )
         if ok and name.strip():
+            if self.job is not None or self.stop is not None:
+                self.host._tabs.setCurrentIndex(2)
+                self.note.setText(
+                    "Finish or cancel the current operation before adding."
+                )
+                return
             self.host._tabs.setCurrentIndex(2)
+            # Opening the tab may have started a scan of the saved project.
+            self.abort()
             self.run(lambda: self.append(name.strip(), pattern))
 
     def append(self, name, pattern):
@@ -7500,8 +7931,6 @@ class _ProjectPage:
         entry = _ProjectEntry(name, pattern)
         updated = _SignatureProject(title, build, arch, (*entries, entry))
         updated.to_bytes()
-        self.abort()
-        self.reviewing = False
         self.set_project(updated)
 
     def edit_table(self):
@@ -7551,7 +7980,19 @@ class _ProjectPage:
         threading.Thread(target=read, daemon=True).start()
         self.timer.start(80)
 
+    def close(self, *_):
+        self.closed = True
+        self.abort()
+
     def abort(self):
+        if self.job is not None:
+            self.token.set()
+            self.scanning = False
+            self.job = self.complete = self.token = None
+            self.outcome = ""
+            self.timer.stop()
+            if not self.closed:
+                self.resolving(False)
         if self.stop is not None:
             self.stop.set()
             self.stop = None
@@ -7559,10 +8000,18 @@ class _ProjectPage:
 
     def poll(self):
         try:
-            self.drain_events()
+            if self.job is not None and not self.scanning:
+                self.advance()
+            elif self.stop is not None:
+                self.drain_events()
         except Exception as exc:
-            self.abort()
-            self.note.setText(str(exc))
+            self.failed(exc)
+
+    def failed(self, exc):
+        outcome = self.outcome
+        self.abort()
+        if not self.closed:
+            self.note.setText(outcome + str(exc))
 
     def drain_events(self):
         import queue
@@ -7603,9 +8052,12 @@ class _ProjectPage:
             self.note.setText(f"Exported to {path}. IDB storage unchanged.")
 
     def start_review(self):
-        self.rows = _resolve_project(self.project)
-        self.reviewing = True
-        self.render()
+        def publish(rows, items):
+            self.rows = rows
+            self.reviewing = True
+            self.render(items)
+
+        self.begin(self.project, publish, table=True, review=True)
 
     def permissions(self):
         C = self.host._qt[2]
@@ -7643,19 +8095,27 @@ class _ProjectPage:
         self.script.setEnabled(bool(count))
 
     def rename(self):
-        result = _apply_project_renames(
-            self.project, self.rows, self.selected(), self.override.isChecked()
-        )
-        self.reviewing = False
-        self.refresh()
-        self.note.setText(result)
+        args = self.project, self.rows, self.selected(), self.override.isChecked()
+
+        def apply(rows):
+            result = _apply_project_renames(*args, verified_rows=rows)
+            self.reviewing = False
+            # The old table now contains stale names, even if refresh is cancelled.
+            self.rows = []
+            self.render()
+            self.refresh(result)
+
+        self.begin(self.project, apply)
 
     def export_script(self):
+        args = self.project, self.rows, self.selected(), self.override.isChecked()
+        self.begin(self.project, lambda rows: self.show_script(args, rows))
+
+    def show_script(self, args, rows):
         W = self.host._qt[0]
         key = self.key
-        text = _project_script(
-            self.project, self.rows, self.selected(), self.override.isChecked()
-        )
+        text = _project_script(*args, verified_rows=rows)
+        self.note.setText("Review the script before exporting.")
         dialog = W.QDialog(self.widget)
         dialog.setWindowTitle("IDAPython preview")
         layout = W.QVBoxLayout(dialog)
@@ -7665,26 +8125,36 @@ class _ProjectPage:
         layout.addWidget(code)
         layout.addWidget(self.host._button("Export script…", dialog.accept))
         dialog.resize(640, 420)
-        if dialog.exec():
+        if dialog.exec() and not self.closed:
             path, _ = W.QFileDialog.getSaveFileName(
                 self.widget, "Export script", "rename.py", "Python (*.py)"
             )
             if path:
                 if not path.lower().endswith(".py") or os.path.islink(path):
                     raise ValueError("Choose a Python script (.py) as the destination.")
-                if key != self.database() or text != _project_script(
-                    self.project, self.rows, self.selected(), self.override.isChecked()
-                ):
-                    raise ValueError("Project results changed. Resolve and review again.")
-                output = self.host._qt[2].QSaveFile(path)
-                data = text.encode("utf-8")
-                if (
-                    not output.open(self.host._qt[2].QIODevice.OpenModeFlag.WriteOnly)
-                    or output.write(data) != len(data)
-                    or not output.commit()
-                ):
-                    raise OSError(output.errorString())
-                self.note.setText(f"Exported to {path}.")
+                if self.closed or key != self.database() or self.rows is not args[1]:
+                    raise ValueError(
+                        "Project results changed. Resolve and review again."
+                    )
+
+                def write(verified):
+                    if text != _project_script(*args, verified_rows=verified):
+                        raise ValueError(
+                            "Project results changed. Resolve and review again."
+                        )
+                    output = self.host._qt[2].QSaveFile(path)
+                    data = text.encode("utf-8")
+                    if (
+                        not output.open(
+                            self.host._qt[2].QIODevice.OpenModeFlag.WriteOnly
+                        )
+                        or output.write(data) != len(data)
+                        or not output.commit()
+                    ):
+                        raise OSError(output.errorString())
+                    self.note.setText(f"Exported to {path}.")
+
+                self.begin(self.project, write)
 
 
 class _SignatureEditor:
@@ -8226,7 +8696,6 @@ class SigMakerDialog:
         modal._content.build(dialog)
         dialog.finished.connect(modal._content._search_timer.stop)
         dialog.finished.connect(modal._content._stop_editor)
-        dialog.finished.connect(modal._content._project_page.abort)
         owner = weakref.ref(modal)
         dialog.finished.connect(lambda *_: cls._clear(owner()))
         dialog.destroyed.connect(lambda *_: cls._clear(owner()))

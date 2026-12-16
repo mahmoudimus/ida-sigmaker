@@ -38,30 +38,306 @@ class ProjectTests(unittest.TestCase):
             ),
         )
         stack.enter_context(
-            patch.object(
-                sm,
-                "_resolve_project",
-                side_effect=lambda p: [
-                    SimpleNamespace(
-                        entry=e,
-                        status="Unique",
-                        matches=(0x100 + i,),
-                        current_name="old",
-                        reason="Keep existing name" if i else "Ready",
-                        eligible=lambda override, i=i: not i or override,
-                    )
-                    for i, e in enumerate(p.entries)
-                ],
-            )
+            patch.object(sm, "_resolve_project", side_effect=AssertionError("sync"))
         )
+        self.revision = stack.enter_context(
+            patch.object(sm.idaapi, "inf_get_database_change_count", return_value=1)
+        )
+        data = bytes.fromhex("AA BB CC DD")
+        for name, value in {
+            "get_first_seg": lambda: SimpleNamespace(start_ea=256, end_ea=260),
+            "get_next_seg": lambda ea: None,
+            "get_bytes": lambda ea, size: data[ea - 256 : ea - 256 + size],
+            "get_full_flags": lambda ea: ea,
+            "is_mapped": lambda ea: True,
+            "is_tail": lambda flags: False,
+            "is_uname": lambda name: True,
+            "get_name_ea": lambda ea, name: sm.idaapi.BADADDR,
+            "get_name": lambda ea: "old",
+            "has_user_name": lambda flags: flags == 258,
+        }.items():
+            stack.enter_context(patch.object(sm.idaapi, name, value))
         qt.QtTests.setUp(self)
         self.load.assert_not_called()
         self.ui._tabs.setCurrentIndex(2)
         self.page = self.ui._project_page
 
+    def wait_until(self, ready):
+        for _ in range(400):
+            if ready():
+                return
+            qt.QTest.qWait(5)
+        self.fail(f"Project operation timed out: {self.page.note.text()}")
+
+    def finish(self):
+        self.wait_until(lambda: self.page.job is None and self.page.stop is None)
+
+    def test_worker_only_scans_snapshots(self):
+        sm, page = self.sm, self.page
+        main = threading.get_ident()
+        scans = []
+        host = set()
+
+        def record(name, function):
+            def traced(*args):
+                host.add((name, threading.get_ident()))
+                return function(*args)
+
+            return traced
+
+        scan = sm._ProjectScan.scan
+
+        def traced_scan(*args):
+            scans.append(threading.get_ident())
+            yield from scan(*args)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sm._ProjectScan, "scan", traced_scan))
+            for obj, name in (
+                (sm.idaapi, "get_bytes"),
+                (sm.idaapi, "get_name"),
+                (page, "make_item"),
+            ):
+                traced = record(name, getattr(obj, name))
+                stack.enter_context(patch.object(obj, name, traced))
+            page.preview(self.project)
+            self.finish()
+        self.assertEqual([r.matches for r in page.rows], [(256,), (258,)])
+        self.assertEqual(len(scans), 2)
+        self.assertNotIn(main, scans)
+        self.assertEqual(
+            host, {(n, main) for n in ("get_bytes", "get_name", "make_item")}
+        )
+
+    def test_cancel_running_scan_ignores_late_result_during_replacement(self):
+        page = self.page
+        entered = threading.Event()
+        release = threading.Event()
+        stopped = threading.Event()
+        resumed = []
+        scan = self.sm._ProjectScan.scan
+
+        def paused_scan(*args):
+            if not entered.is_set():
+                entered.set()
+                try:
+                    release.wait(2)
+                    yield "Late progress"
+                    resumed.append(True)
+                finally:
+                    stopped.set()
+            yield from scan(*args)
+
+        replacement = self.sm._SignatureProject(
+            "One", "old", "x64", self.project.entries[:1]
+        )
+        with patch.object(self.sm._ProjectScan, "scan", paused_scan):
+            page.preview(self.project)
+            try:
+                self.wait_until(entered.is_set)
+                self.assertFalse(page.cancel.isHidden())
+                heartbeat = threading.Event()
+                self.ui._qt[2].QTimer.singleShot(1, heartbeat.set)
+                self.wait_until(heartbeat.is_set)
+                self.assertFalse(stopped.is_set())
+                # These signals are already queued when the user cancels.
+                page.events_out.update.emit(page.token, "Late progress")
+                page.events_out.update.emit(page.token, RuntimeError("old scan"))
+                page.events_out.update.emit(page.token, None)
+                page.cancel.click()
+                self.assertIsNone(page.job)
+                self.assertIsNone(page.incoming)
+                page.preview(replacement)
+            finally:
+                release.set()
+            self.wait_until(stopped.is_set)
+            self.finish()
+        self.assertFalse(resumed)
+        self.assertIs(page.incoming, replacement)
+        self.assertEqual([r.matches for r in page.rows], [(256,)])
+        self.assertNotIn("Late progress", page.note.text())
+
+    def test_only_gil_releasing_native_scanner_runs_in_worker(self):
+        sm = self.sm
+        project = sm._SignatureProject.from_table("Overlap = AA AA\nEnd = AA BB")
+        threads = []
+
+        def scan(data, pattern):
+            threads.append(threading.get_ident())
+            return bytes(data).find(pattern)
+
+        module = SimpleNamespace(Signature=bytes.fromhex, scan_bytes=scan)
+        for releases_gil in (False, True):
+            module.SCAN_BYTES_RELEASES_GIL = releases_gil
+            with (
+                self.subTest(releases_gil=releases_gil),
+                sm._Speedups.use(sm._Speedups(module=module)),
+                patch.object(sm, "_PROJECT_CHUNK_SIZE", 2),
+                patch.object(sm, "_PROJECT_SNAPSHOT_SIZE", 2),
+                patch.object(
+                    sm.idaapi,
+                    "get_bytes",
+                    lambda ea, n: b"\xaa\xaa\xaa\xbb"[ea - 256 : ea - 256 + n],
+                ),
+            ):
+                self.page.preview(project)
+                self.finish()
+                self.assertEqual(
+                    [r.matches for r in self.page.rows], [(256, 257), (258,)]
+                )
+                self.assertEqual(bool(threads), releases_gil)
+                self.assertNotIn(threading.get_ident(), threads)
+                threads.clear()
+
+    def test_database_edit_while_worker_runs_blocks_rename(self):
+        page = self.page
+        page.set_project(self.project)
+        self.finish()
+        page.review.click()
+        self.finish()
+        entered = threading.Event()
+        release = threading.Event()
+        scan = self.sm._ProjectScan.scan
+
+        def paused_scan(*args):
+            entered.set()
+            release.wait(2)
+            yield from scan(*args)
+
+        with (
+            patch.object(self.sm._ProjectScan, "scan", paused_scan),
+            patch.object(self.sm.idaapi, "set_name") as rename,
+        ):
+            page.apply.click()
+            try:
+                self.wait_until(entered.is_set)
+                self.revision.return_value = 2
+            finally:
+                release.set()
+            self.finish()
+            rename.assert_not_called()
+        self.assertTrue(page.reviewing)
+        self.assertIn("changed", page.note.text())
+
+    def test_worker_failure_allows_retry(self):
+        with patch.object(
+            self.sm._ProjectScan, "scan", side_effect=RuntimeError("scan failed")
+        ):
+            self.page.preview(self.project)
+            self.finish()
+        self.assertIn("scan failed", self.page.note.text())
+        self.assertIsNone(self.page.incoming)
+        self.page.preview(self.project)
+        self.finish()
+        self.assertEqual(self.page.incoming, self.project)
+
+    def test_cancel_or_edit_during_apply_preserves_review(self):
+        page = self.page
+        page.set_project(self.project)
+        self.finish()
+        page.review.click()
+        self.finish()
+        page.override.click()
+        page.tree.topLevelItem(1).setCheckState(0, qt.Qt.CheckState.Checked)
+        rows = page.rows
+        with patch.object(self.sm.idaapi, "set_name") as rename:
+            page.apply.click()
+            page.apply.click()
+            self.assertFalse(page.apply.isEnabled())
+            page.cancel.click()
+            self.finish()
+            self.assertTrue(page.reviewing)
+            self.assertEqual(page.selected(), [0, 1])
+            page.apply.click()
+            self.revision.return_value = 2
+            self.finish()
+            self.assertIn("changed", page.note.text())
+            with patch.object(
+                self.sm.idaapi, "get_bytes", side_effect=RuntimeError("read failed")
+            ):
+                page.apply.click()
+                self.finish()
+            self.assertIn("read failed", page.note.text())
+            self.assertIs(page.rows, rows)
+            self.assertEqual(page.selected(), [0, 1])
+            rename.assert_not_called()
+
+    def test_tab_exit_cancels_preflight_and_refresh_keeps_outcome(self):
+        page = self.page
+        page.set_project(self.project)
+        self.finish()
+        page.review.click()
+        self.finish()
+        with patch.object(self.sm.idaapi, "set_name", return_value=True) as rename:
+            page.apply.click()
+            self.ui._tabs.setCurrentIndex(0)
+            qt.QTest.qWait(30)
+            rename.assert_not_called()
+            self.ui._tabs.setCurrentIndex(2)
+            refresh = page.refresh
+
+            def cancel_refresh(message):
+                refresh(message)
+                page.cancel.click()
+
+            with patch.object(page, "refresh", side_effect=cancel_refresh):
+                page.apply.click()
+                self.finish()
+            rename.assert_called_once()
+            self.assertIn("Renamed 1 of 1", page.note.text())
+            self.assertIn("cancelled", page.note.text())
+
+    def test_reuse_and_restore_large_table(self):
+        page = self.page
+        page.preview(self.project)
+        self.finish()
+        with patch.object(page, "make_item", wraps=page.make_item) as make_item:
+            page.accept.click()
+            page.save.click()
+            make_item.assert_not_called()
+            self.ui._plugin._project_session = (
+                page.key,
+                page.project,
+                True,
+                page.rows * 500,
+            )
+            page.key = None
+            page.open()
+            make_item.assert_not_called()
+            self.finish()
+            self.assertEqual(page.tree.topLevelItemCount(), 1000)
+
+    def test_switch_and_close_discard_pending_apply(self):
+        page = self.page
+        with patch.object(self.sm.idaapi, "set_name") as rename:
+            for close in (False, True):
+                page.set_project(self.project)
+                self.finish()
+                page.review.click()
+                self.finish()
+                page.apply.click()
+                if close:
+                    self.dialog.close()
+                else:
+                    self.path.return_value = "other.i64"
+                self.finish()
+                self.assertFalse(page.timer.isActive())
+                rename.assert_not_called()
+
+    def test_open_saved_project_resolves_asynchronously(self):
+        self.load.return_value = self.project
+        self.path.return_value = "saved.i64"
+        self.page.open()
+        self.assertIsNotNone(self.page.job)
+        self.finish()
+        self.assertEqual(len(self.page.rows), 2)
+        self.assertTrue(self.page.saved)
+        self.save.assert_not_called()
+
     def test_preview_separate_from_save_and_reopen(self):
         page = self.page
         page.preview(self.project)
+        self.finish()
         self.assertIsNone(page.project)
         page.accept.click()
         self.assertEqual(page.project, self.project)
@@ -82,8 +358,10 @@ class ProjectTests(unittest.TestCase):
     def test_replacement_requires_individual_opt_in(self):
         page = self.page
         page.preview(self.project)
+        self.finish()
         page.accept.click()
         page.review.click()
+        self.finish()
         self.assertEqual(page.selected(), [0])
         page.override.click()
         self.assertEqual(page.selected(), [0])
@@ -94,7 +372,10 @@ class ProjectTests(unittest.TestCase):
             self.sm, "_apply_project_renames", return_value="Done"
         ) as apply:
             page.apply.click()
+            self.finish()
             self.assertEqual(apply.call_args.args[2:], ([0], False))
+            self.assertEqual(apply.call_args.kwargs["verified_rows"], page.rows)
+            self.assertIn("Done", page.note.text())
 
     def test_cancel_and_switch_ignore_worker_result(self):
         page = self.page
@@ -131,6 +412,7 @@ class ProjectTests(unittest.TestCase):
             self.ui._qt[0].QInputDialog, "getText", return_value=("edited", True)
         ):
             editor.add.click()
+            self.finish()
         (entry,) = self.page.project.entries
         self.assertEqual(entry.name, "edited")
         self.assertEqual(entry.pattern, format(editor._signature, "ida"))
@@ -147,7 +429,7 @@ class ProjectTests(unittest.TestCase):
 
         with patch.object(self.sm, "_import_idb_project", side_effect=worker):
             page.read_idb("old.i64")
-            qt.QTest.qWait(200)
+            self.finish()
         self.assertNotEqual(threads[0], threading.get_ident())
         self.assertIsNone(page.project)
         self.assertEqual(page.incoming, self.project)
@@ -160,8 +442,22 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("broken project", self.page.note.text())
         self.assertFalse(self.page.from_json.isHidden())
         self.page.preview(self.project)
+        self.finish()
         self.page.accept.click()
         self.assertEqual(self.page.project, self.project)
+
+    def test_reopen_restores_table_after_database_error(self):
+        page = self.page
+        page.set_project(self.project)
+        self.finish()
+        self.path.side_effect = RuntimeError("database unavailable")
+        page.open()
+        self.assertEqual(page.tree.topLevelItemCount(), 0)
+        self.path.side_effect = None
+        page.open()
+        self.finish()
+        self.assertEqual(page.tree.topLevelItemCount(), 2)
+        self.assertEqual(page.tree.topLevelItem(0).text(0), "first")
 
     def test_poll_catches_database_close(self):
         self.page.read_idb("old.i64")
@@ -175,8 +471,10 @@ class ProjectTests(unittest.TestCase):
 
         page = self.page
         page.preview(self.project)
+        self.finish()
         page.accept.click()
         page.review.click()
+        self.finish()
         widgets = self.ui._qt[0]
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "build.i64"
@@ -192,8 +490,10 @@ class ProjectTests(unittest.TestCase):
                 ),
             ):
                 page.script.click()
+                self.finish()
                 self.assertEqual(target.read_bytes(), b"original")
                 page.script.click()
+                self.finish()
                 self.assertEqual(script.read_text(), "# example")
 
     def test_unavailable_import_keeps_json_and_table_enabled(self):
@@ -210,7 +510,9 @@ class ProjectTests(unittest.TestCase):
 
         page = self.page
         page.set_project(self.project)
+        self.finish()
         page.review.click()
+        self.finish()
         widgets = self.ui._qt[0]
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "rename.py"
@@ -224,5 +526,6 @@ class ProjectTests(unittest.TestCase):
                 ),
             ):
                 page.script.click()
+                self.finish()
             self.assertFalse(script.exists())
             self.assertIn("review again", page.note.text())

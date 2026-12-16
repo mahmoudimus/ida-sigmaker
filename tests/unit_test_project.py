@@ -141,3 +141,128 @@ class ProjectTests(unittest.TestCase):
         with patch.dict(sys.modules, idaapi=self.api), self.assertRaises(RuntimeError):
             exec(script, {})
         self.api.set_name.assert_not_called()
+
+    def segments(self, *parts):
+        segs = [MagicMock(start_ea=a, end_ea=a + len(b)) for a, b in parts]
+        self.api.get_first_seg.return_value = segs[0]
+        self.api.get_next_seg.side_effect = [*segs[1:], None]
+
+        def read(ea, size):
+            for start, data in parts:
+                if start <= ea < start + len(data):
+                    return data[ea - start : ea - start + size]
+            raise AssertionError(ea)
+
+        self.api.get_bytes.side_effect = read
+
+    def resolve_steps(self, project):
+        steps = sm._project_resolution_steps(project)
+        self.progress = []
+        while True:
+            try:
+                self.progress.append(next(steps))
+            except StopIteration as end:
+                return end.value
+
+    def test_snapshot_batches_reads_until_size_or_deadline(self):
+        self.segments((10, b"abcdefgh"))
+        with (
+            patch.object(sm, "_PROJECT_CHUNK_SIZE", 2),
+            patch.object(sm, "_PROJECT_SNAPSHOT_SIZE", 5),
+            patch.object(sm.time, "monotonic", return_value=0) as clock,
+        ):
+            self.assertEqual(sm._project_snapshot(10, 18, b"x", True), b"xabcde")
+            self.assertEqual(
+                [c.args for c in self.api.get_bytes.call_args_list],
+                [(10, 2), (12, 2), (14, 1)],
+            )
+            self.assertEqual(sm._project_snapshot(15, 18, b"", True), b"fgh")
+            self.assertEqual(sm._project_snapshot(10, 18, b"", False), b"ab")
+            clock.side_effect = [0, 0.001, 0.002]
+            self.assertEqual(sm._project_snapshot(10, 18, b"", True), b"abcd")
+
+    def test_chunk_boundaries_and_gaps(self):
+        project = sm._SignatureProject.from_table(
+            "Cross = AA BB\nMasked = ?A BB C?\nGap = CD EF\n"
+            "Overlap = EF EF\nWide = AA ? ? EF EF"
+        )
+        for backend in (sm._Speedups(), sm._Speedups.current()):
+            self.segments(
+                (9, bytes.fromhex("00 AA BB CD")),
+                (13, b"\xef" * 4),
+                (99, b"\xcd"),
+                (101, b"\xef"),
+            )
+            with sm._Speedups.use(backend), patch.object(sm, "_PROJECT_CHUNK_SIZE", 2):
+                rows = self.resolve_steps(project)
+            self.assertEqual(
+                [r.matches for r in rows], [(10,), (10,), (12,), (13, 14), (10,)]
+            )
+            self.assertTrue(all(isinstance(s, str) for s in self.progress))
+            self.assertGreater(len(self.progress), len(rows))
+            self.assertEqual(self.api.get_bytes.call_count, 6)
+            self.api.get_bytes.reset_mock()
+
+    def test_duplicate_patterns_and_conflicts(self):
+        project = sm._SignatureProject.from_table("One = AA BB\nTwo = AA BB")
+        expected = sm._resolve_project(project)
+        project = sm.dataclasses.replace(
+            project, entries=(project.entries[0], sm._ProjectEntry("Two", "aa bb"))
+        )
+        self.segments((10, b"\xaa\xbb"))
+        with (
+            sm._Speedups.use(sm._Speedups()),
+            patch.object(
+                sm, "_masked_signature_bytes", wraps=sm._masked_signature_bytes
+            ) as compile_pattern,
+        ):
+            rows = self.resolve_steps(project)
+        self.assertEqual([r.reason for r in rows], [r.reason for r in expected])
+        compile_pattern.assert_called_once()
+
+    def test_can_close_during_common_anchor(self):
+        self.segments((10, bytes(65536)))
+        project = sm._SignatureProject.from_table("Absent = 00 F?")
+        with sm._Speedups.use(sm._Speedups()):
+            steps = sm._project_resolution_steps(project)
+            while not self.api.get_bytes.called:
+                next(steps)
+            self.assertIn("Scanning", next(steps))
+            steps.close()
+            self.assertEqual(list(steps), [])
+        self.api.get_name.assert_not_called()
+
+    def test_partial_read_rejected(self):
+        self.segments((10, b"\xaa\xbb"))
+        self.api.get_bytes.side_effect = [b"\xaa"]
+        with self.assertRaises(RuntimeError):
+            self.resolve_steps(self.project)
+
+    def test_verified_rows_rechecked_without_rescan(self):
+        rows = sm._resolve_project(self.project)
+        self.segments((10, b"\xaa\xbb" + bytes(8) + b"\xcc\xdd"))
+        fresh = self.resolve_steps(self.project)
+        self.assertEqual(rows, fresh)
+        with patch.object(sm, "_resolve_project", side_effect=AssertionError):
+            for operation in (sm._project_script, sm._apply_project_renames):
+                with self.assertRaises(ValueError):
+                    operation(self.project, rows, [0], False, verified_rows=fresh[:1])
+                operation(self.project, rows, [0], False, verified_rows=fresh)
+        self.api.set_name.assert_called_once()
+
+    def test_masked_prefix_keeps_earliest_hit(self):
+        self.segments(
+            (0, bytes.fromhex("020c0907000f0e0a0a0c010e0a0b0d010709040d0d0508050f"))
+        )
+        project = sm._SignatureProject.from_table("Candidate = ?? 0E")
+        self.assertEqual(self.resolve_steps(project)[0].matches, (5, 10))
+
+    def test_dense_exact_hits_in_address_order(self):
+        self.segments((0, bytes.fromhex("020101000100010100010002000100000200")))
+        project = sm._SignatureProject.from_table("Candidate = 00 01 00")
+        self.assertEqual(self.resolve_steps(project)[0].matches, (3, 8))
+
+    def test_dense_two_byte_hits(self):
+        self.segments((0, bytes.fromhex("01010101000001020100020000010001020002000000")))
+        project = sm._SignatureProject.from_table("Candidate = 01 00")
+        self.assertEqual(self.resolve_steps(project)[0].matches, (3, 8))

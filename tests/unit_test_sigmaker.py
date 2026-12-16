@@ -1027,6 +1027,17 @@ class TestSimdScanBytes(CoveredUnitTest):
             self.assertEqual(result, -1)
             self.assertEqual(ran, expected, type(view))
 
+    def test_repeated_endpoints_still_require_the_last_byte(self):
+        # An interior anchor admits the first candidate, whose final byte
+        # differs. Exercise vector lanes and the scalar tail.
+        for offset in (0, 15, 16, 31, 32, 63, 92):
+            data = bytearray(96)
+            data[offset : offset + 4] = b"\x00\xab\x00\x01"
+            sig = _speedups_signature("00 AB 00 00")
+            self.assertEqual(_speedups_scan_bytes(data, sig), -1)
+            data[offset + 3] = 0
+            self.assertEqual(_speedups_scan_bytes(data, sig), offset)
+
     def test_scan_every_vector_lane_and_tail(self):
         # In a baseline x86 build, runtime AVX2 dispatch still owes 32 lanes.
         level = _speedups_module().simd_best_level()

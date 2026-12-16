@@ -507,7 +507,7 @@ cdef inline const uint8_t* _safe_search(const uint8_t* s, const uint8_t* e,
 
 cdef const uint8_t* _verify_lanes(const uint8_t* s, const uint8_t* p,
                                   const uint8_t* m, size_t k, unsigned em) noexcept nogil:
-    # Both endpoints already matched. Check interiors in address order.
+    # The second anchor may be interior. Always verify the last exact byte.
     cdef unsigned o
     cdef size_t j
     while em:
@@ -515,7 +515,7 @@ cdef const uint8_t* _verify_lanes(const uint8_t* s, const uint8_t* p,
         if k == 2:
             return s + o
         if m == NULL:
-            if memcmp(<const void*>(s + o + 1), <const void*>(p + 1), <size_t>(k - 2)) == 0:
+            if memcmp(<const void*>(s + o + 1), <const void*>(p + 1), <size_t>(k - 1)) == 0:
                 return s + o
         else:
             j = 1
@@ -539,7 +539,7 @@ cdef inline const uint8_t* _simd_then_scalar(const uint8_t* s, const uint8_t* e,
         unsigned em
         const uint8_t* hit
         size_t vec_last_start
-        size_t total_starts
+        size_t total_starts, anchor
         unsigned char p0, pk
         int m0, mk
         
@@ -549,7 +549,13 @@ cdef inline const uint8_t* _simd_then_scalar(const uint8_t* s, const uint8_t* e,
 
     total_starts = n - k + 1
     p0 = p[0]
-    pk = p[k-1]
+    anchor = k - 1
+    if m == NULL:
+        # Repeated endpoints admit every lane in matching padding. Prefer a
+        # distinct exact byte when possible. Masked scans keep both endpoints.
+        while anchor > 1 and p[anchor] == p0:
+            anchor -= 1
+    pk = p[anchor]
     # A full mask keeps exact and masked anchors on the same SIMD path.
     m0 = 0xFF
     mk = 0xFF
@@ -563,11 +569,11 @@ cdef inline const uint8_t* _simd_then_scalar(const uint8_t* s, const uint8_t* e,
             # Direct calls let the compiler hoist broadcasts out of the loop.
             # The 16-lane backend is fixed by the build architecture.
             if stride == 32:
-                em = _scan32_anchors_inline(s + i, s + i + k - 1, p0, pk, m0, mk)
+                em = _scan32_anchors_inline(s + i, s + i + anchor, p0, pk, m0, mk)
             elif _compiled_arch_kind() == 2:
-                em = _scan16_anchors_inline(s + i, s + i + k - 1, p0, pk, m0, mk)
+                em = _scan16_anchors_inline(s + i, s + i + anchor, p0, pk, m0, mk)
             else:
-                em = _scan16_anchors_sse2_inline(s + i, s + i + k - 1, p0, pk, m0, mk)
+                em = _scan16_anchors_sse2_inline(s + i, s + i + anchor, p0, pk, m0, mk)
             if em:
                 hit = _verify_lanes(s + i, p, m, k, em)
                 if hit != NULL:

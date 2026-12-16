@@ -242,6 +242,11 @@ extern "C"
     // ----- NEON 16B movemask -----
     static inline unsigned _neon_movemask_u8(uint8x16_t in)
     {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        // Most blocks have no candidates. Avoid packing their lane bits.
+        if (!vmaxvq_u8(in))
+            return 0;
+#endif
         static const uint8_t bit_tbl[16] =
             {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         // Comparison lanes are 0xff or 0x00. Preserve each lane's weight.

@@ -5690,6 +5690,221 @@ def _is_local_branch(insn, function_start: int) -> bool:
     return False
 
 
+_PROJECT_NODE = "$ SigMaker.Project"
+_PROJECT_TIMEOUT = 120.0
+
+
+def _project_idb_path() -> str:
+    import ida_loader
+
+    return ida_loader.get_path(ida_loader.PATH_TYPE_IDB) or ""
+
+
+def _load_idb_project() -> _SignatureProject | None:
+    import ida_netnode
+
+    data = ida_netnode.netnode(_PROJECT_NODE, 0, False).getblob(0, "P")
+    return _SignatureProject.from_bytes(bytes(data)) if data else None
+
+
+def _save_idb_project(project: _SignatureProject) -> None:
+    import ida_netnode
+
+    data = project.to_bytes()
+    if not ida_netnode.netnode(_PROJECT_NODE, 0, True).setblob(data, 0, "P"):
+        raise OSError("Could not save the project in this IDB.")
+
+
+def _load_json_project(path: str | pathlib.Path) -> _SignatureProject:
+    with open(path, "rb") as stream:
+        return _SignatureProject.from_bytes(stream.read(_PROJECT_MAX_BYTES + 1))
+
+
+def _save_json_project(path: str | pathlib.Path, project: _SignatureProject) -> None:
+    import tempfile
+
+    data = project.to_bytes()
+    target = pathlib.Path(path)
+    if target.suffix.lower() != ".json":
+        raise ValueError("Choose a .json file for the project.")
+    stream = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+    try:
+        with stream:
+            stream.write(data)
+        os.replace(stream.name, target)
+    finally:
+        pathlib.Path(stream.name).unlink(missing_ok=True)
+
+
+def _project_python() -> str | None:
+    """Find a candidate without spawning Python or loading IDALib into IDA."""
+    override = os.environ.get("SIGMAKER_IDALIB_PYTHON")
+    if override:
+        path = pathlib.Path(override).expanduser()
+        return (
+            str(path)
+            if path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
+            else None
+        )
+    roots = [os.environ.get("VIRTUAL_ENV"), sys.prefix, sys.exec_prefix]
+    for name in ("IDA_INSTALL_DIR", "IDA_PREFIX"):
+        if base := os.environ.get(name):
+            roots.append(os.path.join(base, ".venv"))
+    for root in roots:
+        if not root or not os.path.isabs(root):
+            continue
+        prefix = pathlib.Path(root)
+        if os.name == "nt":
+            candidates = ("Scripts/python.exe", "python.exe")
+            pattern = "Lib/site-packages/idapro"
+        else:
+            candidates = ("bin/python3", "bin/python")
+            pattern = "lib/python*/site-packages/idapro"
+        for candidate in candidates:
+            path = prefix / candidate
+            if path.is_file() and os.access(path, os.X_OK) and any(prefix.glob(pattern)):
+                return str(path)
+    return None
+
+
+# Run in a fresh interpreter. Never import idapro or switch IDBs in the host.
+_PROJECT_HELPER = (
+    """
+import sys, pathlib
+try:
+    import idapro
+    import ida_netnode
+except ImportError:
+    sys.exit(2)
+if idapro.open_database(sys.argv[1], False) != 0:
+    sys.exit(3)
+try:
+    data = ida_netnode.netnode(%r, 0, False).getblob(0, "P")
+    if not data:
+        sys.exit(4)
+    pathlib.Path(sys.argv[2]).write_bytes(data)
+finally:
+    idapro.close_database(False)
+"""
+    % _PROJECT_NODE
+)
+
+
+def _import_idb_project(
+    path: str | pathlib.Path,
+    cancelled: typing.Callable[[], bool],
+    progress: typing.Callable[[str], None],
+) -> _SignatureProject:
+    """Worker only. Copy a closed IDB and reap the child before removing its files."""
+    import subprocess
+    import tempfile
+
+    deadline = time.monotonic() + _PROJECT_TIMEOUT
+
+    def check() -> None:
+        if cancelled():
+            raise InterruptedError("Import canceled.")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("IDB import timed out. Try a JSON export.")
+
+    source = pathlib.Path(path)
+
+    def check_source() -> os.stat_result:
+        if (
+            source.suffix.lower() != ".i64"
+            or source.is_symlink()
+            or not source.is_file()
+        ):
+            raise ValueError("Choose an existing .i64 file, not a link.")
+        sidecars = (
+            ".id0",
+            ".id1",
+            ".id2",
+            ".nam",
+            ".til",
+            ".lck",
+            ".lock",
+            ".i64.lock",
+            ".i64.lck",
+        )
+        if any(source.with_suffix(ext).exists() for ext in sidecars):
+            raise ValueError(
+                "This IDB appears to be in use. Close it before importing."
+            )
+        return source.stat()
+
+    check()
+    before = check_source()
+    python = _project_python()
+    if not python:
+        raise RuntimeError(
+            "IDALib unavailable. Set SIGMAKER_IDALIB_PYTHON or use a JSON export."
+        )
+    with tempfile.TemporaryDirectory() as directory:
+        copy = pathlib.Path(directory) / "private.i64"
+        output = pathlib.Path(directory) / "project.json"
+        progress("Copying the source IDB…")
+        with source.open("rb") as src, copy.open("xb") as dst:
+            if src.read(4) != b"IDA2":
+                raise ValueError("Invalid .i64 database.")
+            src.seek(0)
+            while chunk := src.read(1024 * 1024):
+                check()
+                dst.write(chunk)
+        after = check_source()
+        if (
+            not os.path.samestat(before, after)
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != copy.stat().st_size
+            or after.st_size != before.st_size
+        ):
+            raise ValueError("Source IDB changed during import.")
+        progress("Reading the project with IDALib…")
+        check()
+        keys = (
+            "HOME",
+            "PATH",
+            "IDA_INSTALL_DIR",
+            "IDA_PREFIX",
+            "LANG",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "SYSTEMROOT",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+        )
+        with subprocess.Popen(
+            [python, "-I", "-c", _PROJECT_HELPER, str(copy), str(output)],
+            cwd=directory,
+            env={key: os.environ[key] for key in keys if key in os.environ},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as child:
+            try:
+                while child.poll() is None:
+                    check()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        child.wait(timeout=0.1)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        check()
+        if child.returncode == 4:
+            raise ValueError("No SigMaker project saved in this IDB.")
+        if child.returncode == 2:
+            raise RuntimeError(
+                "IDALib unavailable in the selected Python. Use a JSON export."
+            )
+        if child.returncode != 0 or not output.is_file():
+            raise RuntimeError("IDALib could not read this IDB. Try a JSON export.")
+        return _load_json_project(output)
+
+
 class Profiler:
     """Central holder for the optional cProfile session behind the Start/Stop
     Profiling actions.

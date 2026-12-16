@@ -4,6 +4,16 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 ## [Unreleased]
 
+### Changed
+
+- **Ctrl-Alt-S now generates and copies a signature immediately.** To open the floating editor, choose **Edit → Plugins → Signature Maker (py)** or **SigMaker → Show SigMaker** in the disassembly context menu. **Ctrl-Alt-F** opens Search. The Create menu keeps cursor, function, xref and selection actions together. Settings persist across sessions.
+- Inspect one output format at a time and switch formats without rerunning generation. Search keeps its own results. Recent signatures remain available during the session.
+
+### Added
+
+- Edit wildcards by byte, range or instruction. Compact groups follow IDA's instruction boundaries. Enable **Show operands** for disassembly rows and operand highlighting. Double-click an offset to jump to the source, use **Ctrl+Z** to undo, or **Reset** to restore the generated mask.
+- Live checks report whether an edit still identifies the original address. **Find matches** opens the edited pattern in Search and preserves the original segment for scoped signatures.
+
 ## [1.17.2] - 2026-12-16
 
 ### Fixed
@@ -14,6 +24,7 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 - ARM64 scans skip lane-mask construction when a vector contains no candidates. Exact patterns with matching first and last bytes can use a different interior byte to filter candidates in repeated padding.
 - The native scanner releases the Python GIL when scanning immutable bytes or contiguous views backed by bytes. Mutable buffers retain the GIL.
+
 
 ## [1.17.1] - 2026-12-15
 

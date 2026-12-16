@@ -183,15 +183,45 @@ In the disassembly view, place the cursor on an instruction and press
 in IDA's Output window and copies your preferred format to the clipboard.
 
 Open **Edit → Plugins → Signature Maker (py)** to inspect results in a floating
-window. The **Create** tab offers **At cursor**, **In function** (the shortest
-unique signature in the current function), **From xrefs** and **Copy selection**.
+window. On **Create**, the arrow beside the main button opens **At cursor**,
+**In function** (the shortest unique signature in the current function),
+**From xrefs** and **Copy selection**. You can also use the SigMaker submenu
+in the disassembly view. The main button follows the current context. An
+active selection takes priority, followed by references for a data item
+and generation at the cursor for code.
 The **Search** tab keeps its matches separate, so you can return to **Create**
 without losing the generated signature.
 
-To copy a different format, double-click its row or select it and use the copy
-button. Both copy the entire signature even when the column is too narrow to
-show it. **Recent signatures** also lists signatures generated with **Ctrl-Alt-S**
-while the window was closed.
+The editor opens in compact view. Each group starts with the instruction
+mnemonic and its hexadecimal offset from the signature start. **Show operands**
+switches to one instruction per line. SigMaker remembers that choice.
+IDA supplies the instruction boundaries, including the ARM or Thumb mode at
+each address. Data and incomplete instructions appear as raw bytes.
+Long signatures wrap between instructions. **Previous** and **Next**
+page through large selections without changing which bytes are copied.
+
+| Interaction | Result |
+| --- | --- |
+| Click a byte | Toggle between its original value and a wildcard. |
+| Shift-click a second byte | Wildcard the inclusive range, or restore it if all its bytes are wildcards. |
+| Click a mnemonic | Apply the same rule to the entire instruction. |
+| Hover over an operand in expanded view | Highlight known encoding bytes. Several operands can share one byte. Unmapped operands have no highlight. |
+| Double-click an offset | Jump to that address in IDA. |
+| **Undo** or **Ctrl+Z** | Undo one edit. |
+| **Reset** | Restore the original wildcard mask. |
+
+Changes affect only the working signature. Choose an output format and click
+**Copy** to put the full edited text on the clipboard. **Recent** keeps the
+original generated signatures, including results from **Ctrl-Alt-S** while
+the window was closed.
+
+After an edit, the quick check stops at the second match. **2+ matches**
+means the pattern is ambiguous. Use **Find matches** for the full count and
+addresses. Use an explicit check for patterns with fewer than four fixed
+bytes, signatures over 512 bytes, or databases over 512 MiB. Keep at
+least one byte fixed. A segment-scoped
+check stays anchored to the signature's original segment. Uniqueness in
+one database does not establish uniqueness in another build.
 
 | Signature type | Example preview |
 | --- | ----------- |
@@ -202,8 +232,8 @@ while the window was closed.
 
 ### Finding XREFs
 
-Place the cursor on the target address and choose **From xrefs** on the
-**Create** tab. SigMaker lists the shortest signatures for references to that
+Place the cursor on the target address and choose **From xrefs** from the
+**Create** menu. SigMaker lists the shortest signatures for references to that
 address. Select a row to copy its signature with the copy button, or double-click
 the row to jump to the reference.
 

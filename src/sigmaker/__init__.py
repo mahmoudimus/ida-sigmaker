@@ -28,6 +28,7 @@ import time
 import traceback
 import types
 import typing
+import weakref
 
 import ida_allins
 import ida_registry
@@ -1154,6 +1155,7 @@ class SigMakerSettings:
     wildcard_policy_mask: int = _SETTINGS_UNSET_MASK
     wildcard_struct_offsets: bool = False
     wildcard_register_fields: bool = False
+    show_operands: bool = False
 
     def with_policy(self, policy: "WildcardPolicy") -> "SigMakerSettings":
         return dataclasses.replace(
@@ -5962,6 +5964,222 @@ def _load_qt():
         return None
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _InstructionGroup:
+    offset: int
+    size: int
+    mnemonic: str
+    operands: tuple[str, ...]
+    spans: tuple[tuple[int, ...], ...]
+    mode: str
+
+
+def _instruction_mode(ea: int) -> str:
+    processor = idaapi.ph_get_id()
+    if processor == idaapi.PLFM_ARM:
+        if idaapi.inf_is_64bit():
+            return "AArch64"
+        return "Thumb" if _is_thumb_at(ea) else "ARM"
+    if processor == idaapi.PLFM_386:
+        return "x86-64" if idaapi.inf_is_64bit() else "x86"
+    return idaapi.inf_get_procname()
+
+
+def _arm_operand_bytes(mode, raw, count):
+    """Known little-endian fields only. Each operand can share opcode bytes."""
+    if not raw or idaapi.inf_is_be():
+        return ()
+    word = int.from_bytes(raw, "little")
+    if mode == "Thumb" and len(raw) == 2:
+        if word & 0xE000 == 0x2000:  # MOV/CMP/ADD/SUB imm8
+            return ((1,), (0,))
+        if word & 0xF800 == 0xE000:  # B imm11
+            return ((0, 1),)
+    if len(raw) != 4:
+        return ()
+    if mode == "Thumb":
+        # IDA can fold MOVS Rd, #imm8 followed by LSLS Rd, Rd, #shift.
+        rd = (word >> 8) & 7
+        shift = word >> 16
+        if word & 0xF800 == 0x2000 and shift & 0xF83F == (rd << 3) | rd:
+            return ((1, 2), (0, 2, 3))
+        return ()
+    if mode == "ARM":
+        if word & 0x0FE00000 == 0x03A00000:  # MOV rotated immediate
+            return ((1,), (0, 1))
+        if word & 0x0E000000 == 0x0A000000:  # B/BL imm24
+            return ((0, 1, 2),)
+    if mode != "AArch64":
+        return ()
+    encoding = _aarch64_encoding(word)
+    if encoding is None:
+        return ()
+    name, fields = encoding
+    spans = tuple(tuple(range(lo // 8, hi // 8 + 1)) for lo, hi in fields)
+    if name == "ADR/ADRP":
+        return spans[0], spans[1] + spans[2]
+    if name == "TBZ/TBNZ":
+        return spans[0], spans[2] + (3,), spans[1]
+    if name == "LDP/STP":
+        return spans[0], spans[2], (0, 1, 2)
+    if name.startswith(("LDR/STR", "LDUR/STUR")):
+        if name == "LDR/STR (post-index)" and count == 3:
+            return spans
+        return spans[0], (0, 1, 2)
+    if name in ("logical (register)", "ADD/SUB (register)"):
+        if count == 2 and word & 0x7FE0FFE0 == 0x2A0003E0:  # MOV alias of ORR
+            return spans[0], spans[3]
+        return spans[0], spans[1], spans[3]
+    if name in ("ADD/SUB (immediate)", "logical (immediate)") and count == 2:
+        if word & 31 == 31 and word & (1 << 29):  # CMP/CMN/TST
+            return spans[1:]
+        return ()
+    if name in ("bitfield", "MADD/MSUB"):
+        return ()
+    return spans
+
+
+def _x86_operand_bytes(mode, raw, ops):
+    """Split IDA field starts at the next field. Only known opcodes imply ModRM."""
+    size = len(raw)
+    starts = sorted({op.offb for op in ops if 0 < op.offb < size} | {size})
+    spans = [set() for _ in ops]
+    for span, op in zip(spans, ops):
+        if 0 < op.offb < size:
+            span.update(range(op.offb, next(end for end in starts if end > op.offb)))
+    i = 0
+    while i < size and raw[i] in (
+        0x26,
+        0x2E,
+        0x36,
+        0x3E,
+        0x64,
+        0x65,
+        0x66,
+        0x67,
+        0xF0,
+        0xF2,
+        0xF3,
+    ):
+        i += 1
+    rex = i < size and mode == "x86-64" and 0x40 <= raw[i] <= 0x4F
+    if rex:
+        i += 1
+    if i >= size:
+        return spans
+    opcode = raw[i]
+    if (
+        (0x50 <= opcode <= 0x5F or 0xB0 <= opcode <= 0xBF)
+        and ops
+        and ops[0].type == idaapi.o_reg
+    ):
+        if rex and raw[i - 1] & 1:
+            spans[0].add(i - 1)
+        spans[0].add(i)
+    elif i + 1 < size and (
+        (opcode < 0x40 and opcode & 7 <= 3)
+        or opcode
+        in (
+            0x69,
+            0x6B,
+            0x80,
+            0x81,
+            0x83,
+            0x84,
+            0x85,
+            0x86,
+            0x87,
+            0x88,
+            0x89,
+            0x8A,
+            0x8B,
+            0x8D,
+            0xC6,
+            0xC7,
+            0xFF,
+        )
+    ):
+        for span, op in zip(spans, ops):
+            if op.type in (idaapi.o_reg, idaapi.o_displ, idaapi.o_phrase, idaapi.o_mem):
+                span.add(i + 1)
+                if (
+                    op.type != idaapi.o_reg
+                    and raw[i + 1] & 7 == 4
+                    and i + 2 < starts[0]
+                ):
+                    span.add(i + 2)  # SIB
+    return spans
+
+
+def _decode_group(ea: int, offset: int, size: int) -> _InstructionGroup | None:
+    insn = idaapi.insn_t()
+    if idaapi.decode_insn(insn, ea) != size:
+        return None
+    mode = _instruction_mode(ea)
+    operands, ops = [], []
+    for index, op in enumerate(insn):
+        if op.type == idaapi.o_void:
+            break
+        text = idc.print_operand(ea, index)
+        if text:
+            operands.append(text)
+            ops.append(op)
+    raw = idaapi.get_bytes(ea, size)
+    spans = ()
+    if raw and len(raw) == size:
+        if mode in ("ARM", "Thumb", "AArch64"):
+            spans = _arm_operand_bytes(mode, raw, len(ops))
+        elif mode in ("x86", "x86-64"):
+            spans = _x86_operand_bytes(mode, raw, ops)
+    if len(spans) != len(ops):
+        spans = [()] * len(ops)
+    return _InstructionGroup(
+        offset,
+        size,
+        idc.print_insn_mnem(ea),
+        tuple(operands),
+        tuple(tuple(offset + i for i in sorted(span)) for span in spans),
+        mode,
+    )
+
+
+def _instruction_groups(address: int | None, length: int) -> list[_InstructionGroup]:
+    """Partition a signature at actual IDA item boundaries without decoding tails."""
+    groups = []
+
+    def append_raw(start, end):
+        for pos in range(start, end, 16):
+            groups.append(
+                _InstructionGroup(pos, min(16, end - pos), "Bytes", (), (), "Raw")
+            )
+
+    offset = raw_start = 0
+    while address is not None and offset < length:
+        ea = address + offset
+        try:
+            head = idaapi.get_item_head(ea)
+            if not isinstance(head, int) or head > ea:
+                break
+            size = idaapi.get_item_size(head)
+            if not isinstance(size, int) or head + size <= ea:
+                offset += 1
+                continue
+            if head + size > address + length:
+                break
+            if head == ea and is_address_marked_as_code(ea):
+                group = _decode_group(ea, offset, size)
+                if group is not None:
+                    append_raw(raw_start, offset)
+                    groups.append(group)
+                    raw_start = offset + size
+            offset = head + size - address
+        except (AttributeError, TypeError, ValueError, RuntimeError, OverflowError):
+            # A database can disappear while the floating window is still open.
+            break
+    append_raw(raw_start, length)
+    return groups
+
+
 class SigMakerContent:
     """Shared Create and Search pages for the floating dialogs."""
 
@@ -5971,6 +6189,10 @@ class SigMakerContent:
         self._tabs = self._result_tree = self._recent_tree = None
         self._search_edit = self._search_tree = None
         self._copy_button = None
+        self._editor = None
+        self._scope_anchor = None
+        self._query_revision = 0
+        self._unchecked_range = False
 
     def build(self, container) -> None:
         self._qt = _load_qt()
@@ -5982,6 +6204,7 @@ class SigMakerContent:
         if not G.QFontInfo(self._mono).fixedPitch():
             self._mono = G.QFont("monospace")
             self._mono.setStyleHint(G.QFont.StyleHint.Monospace)
+        self._auto_search_ok = _database_span_bytes() <= _AUTO_SEARCH_MAX_DB_BYTES
         outer = W.QVBoxLayout(container)
         outer.setContentsMargins(10, 10, 10, 10)
         search = container
@@ -5990,6 +6213,8 @@ class SigMakerContent:
             outer.addWidget(self._tabs)
             create = W.QWidget()
             search = W.QWidget()
+            # The hidden match list should not force a tall empty Create page.
+            search.setSizePolicy(W.QSizePolicy.Policy.Preferred, W.QSizePolicy.Policy.Ignored)
             self._tabs.addTab(create, "Create")
             self._tabs.addTab(search, "Search")
             settings = W.QToolButton()
@@ -6044,29 +6269,65 @@ class SigMakerContent:
         return button
 
     def _build_create(self, layout):
-        W, G, _ = self._qt
+        W, G, C = self._qt
         actions = W.QHBoxLayout()
+        self._source = self._label("")
+        self._source.setTextFormat(C.Qt.TextFormat.RichText)
+        self._source.setWordWrap(False)
+        actions.addWidget(self._source, 1)
+        self._recent_menu = W.QPushButton("Recent")
+        self._recent_menu.setAutoDefault(False)
+        self._recent_menu.setMenu(W.QMenu(self._recent_menu))
+        self._recent_menu.hide()
+        actions.addWidget(self._recent_menu)
+        self._generate = W.QToolButton()
+        self._generate.setPopupMode(W.QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        menu = W.QMenu(self._generate)
+        self._generate.setMenu(menu)
         for label, handler in (
             ("At cursor", self._plugin._action_create_cursor),
             ("In function", self._plugin._action_create_function),
             ("From xrefs", self._plugin._action_create_xrefs),
             ("Copy selection", self._plugin._action_copy_selection),
         ):
-            actions.addWidget(self._button(label, handler), 1)
+            menu.addAction(label).triggered.connect(lambda _=False, fn=handler: fn())
+        self._generate.clicked.connect(self._generate_primary)
+        actions.addWidget(self._generate)
         layout.addLayout(actions)
-        self._status_label = self._label("Choose a source above to create a signature.")
-        layout.addWidget(self._status_label)
+        self._create_layout = layout
+        self._rows = W.QWidget()
+        rows = W.QVBoxLayout(self._rows)
+        rows.setContentsMargins(0, 0, 0, 0)
+        self._status_label = self._label(
+            "Ctrl-Alt-S   Generate and copy a signature at the cursor.\n"
+            "Ctrl-Alt-F   Search for a signature.\n\n"
+            "Use the button menu for functions, references or a selection."
+        )
+        rows.addWidget(self._status_label)
         self._result_tree = self._tree("Format", "Signature")
+        self._result_tree.hide()
         self._recent_tree = self._tree("Address", "Recent signatures")
-        layout.addWidget(self._result_tree, 5)
-        layout.addWidget(self._recent_tree, 4)
+        rows.addWidget(self._result_tree, 5)
+        rows.addWidget(self._recent_tree, 4)
         footer = W.QHBoxLayout()
         self._feedback = self._label("Select a row to copy its full signature.")
         footer.addWidget(self._feedback, 1)
         self._copy_button = self._button("Copy selected", self._copy_selected)
         self._copy_button.setEnabled(False)
         footer.addWidget(self._copy_button)
-        layout.addLayout(footer)
+        rows.addLayout(footer)
+        layout.addWidget(self._rows, 1)
+        self._update_context()
+
+        class ActivationFilter(C.QObject):
+            def eventFilter(inner, obj, event):
+                if event.type() in (C.QEvent.Type.WindowActivate, C.QEvent.Type.FocusIn):
+                    self._update_context()
+                return False
+
+        self._activation = ActivationFilter(self._tabs)
+        self._tabs.window().installEventFilter(self._activation)
+        self._generate.installEventFilter(self._activation)
         for tree in (self._result_tree, self._recent_tree):
             tree.itemSelectionChanged.connect(
                 lambda tree=tree: self._selection_changed(tree)
@@ -6076,6 +6337,77 @@ class SigMakerContent:
             copy.setContext(self._qt[2].Qt.ShortcutContext.WidgetShortcut)
             copy.activated.connect(self._copy_selected)
         self._refresh_recent()
+        if not self._recent_tree.topLevelItemCount():
+            self._feedback.hide()
+            self._copy_button.hide()
+
+    def _update_context(self):
+        selected = False
+        with contextlib.suppress(Exception):
+            selected, _, _ = idaapi.read_range_selection(idaapi.get_current_viewer())
+        data = False
+        with contextlib.suppress(Exception):
+            ea = idaapi.get_screen_ea()
+            if self._rows.isVisibleTo(self._tabs):
+                self._describe_address(int(ea))
+            if idaapi.is_mapped(ea):
+                flags = idaapi.get_flags(ea)
+                data = idaapi.is_data(flags) and not idaapi.is_code(flags)
+        if selected:
+            self._generate.setText("Copy selection")
+            return self._plugin._action_copy_selection
+        if data:
+            self._generate.setText("From xrefs")
+            return self._plugin._action_create_xrefs
+        self._generate.setText("Generate at cursor")
+        return self._plugin._action_create_cursor
+
+    def _describe_address(self, ea, mode=""):
+        from html import escape
+
+        name = _func_name_suffix(ea).strip()[1:-1]
+        self._source.setToolTip(name)
+        short = self._source.fontMetrics().elidedText(
+            name, self._qt[2].Qt.TextElideMode.ElideRight, 135
+        )
+        title = f"<b>{escape(short)}</b> &nbsp; " if name else ""
+        suffix = f" &nbsp; · &nbsp; {escape(mode)}" if mode else ""
+        self._source.setText(f"{title}{ea:#x}{suffix}")
+
+    def _generate_primary(self):
+        handler = self._update_context()
+        handler()
+
+    def _remember_operands(self, checked):
+        store = self._plugin._settings_store
+        store.save(dataclasses.replace(store.load(), show_operands=bool(checked)))
+
+    def _find_edited(self, text, scope_ea):
+        self.focus_search()
+        self._search_edit.setText(text)
+        self._segment_only.setChecked(scope_ea is not None)
+        self._scope_anchor = scope_ea
+        self._segment_only.setText(
+            f"Segment containing {scope_ea:#x}" if scope_ea is not None else "Current segment only"
+        )
+        editor = self._editor
+        signature = editor._signature if editor else None
+        results = self.run_search(force=True)
+        if (
+            results is None
+            or editor is None
+            or editor.widget.isHidden()
+            or signature is not editor._signature
+            or editor._scope != scope_ea
+            or format(signature, "ida") != text
+        ):
+            return
+        count = results.match_count
+        if count == 1:
+            status = "Unique" if int(results.matches[0]) == editor._address else "1 match elsewhere"
+        else:
+            status = f"{count} matches"
+        editor._status(status + editor._suffix())
 
     def _build_search(self, layout, container):
         W, _, C = self._qt
@@ -6095,7 +6427,6 @@ class SigMakerContent:
         self._search_tree = self._tree("Address", "Function")
         layout.addWidget(self._search_tree, 1)
         layout.addWidget(self._label("Double-click a match or press Enter to jump."))
-        self._auto_search_ok = _database_span_bytes() <= _AUTO_SEARCH_MAX_DB_BYTES
         self._search_timer = C.QTimer(container)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(_SEARCH_DEBOUNCE_MS)
@@ -6105,7 +6436,14 @@ class SigMakerContent:
         self._search_edit.returnPressed.connect(lambda: self.run_search(force=True))
 
     def _page_changed(self, index):
+        policy = self._qt[0].QSizePolicy.Policy
+        self._tabs.widget(1).setSizePolicy(
+            policy.Preferred, policy.Preferred if index == 1 else policy.Ignored
+        )
         if index == 1:
+            window = self._tabs.window()
+            if window.height() < 350:
+                window.resize(window.width(), 350)
             self._search_edit.setFocus()
         else:
             self._search_timer.stop()
@@ -6118,6 +6456,9 @@ class SigMakerContent:
             self._search_edit.selectAll()
 
     def _schedule_search(self, *_args):
+        self._query_revision += 1
+        self._scope_anchor = None
+        self._segment_only.setText("Current segment only")
         self._search_timer.stop()
         self._search_tree.clear()
         text = self._search_edit.text().strip()
@@ -6125,7 +6466,9 @@ class SigMakerContent:
         if text:
             self._search_timer.start()
 
-    def run_search(self, force: bool = False) -> None:
+    def run_search(self, force: bool = False) -> SearchResults | None:
+        self._query_revision += 1
+        revision = self._query_revision
         self._search_timer.stop()
         self._search_tree.clear()
         text = self._search_edit.text().strip()
@@ -6140,10 +6483,30 @@ class SigMakerContent:
                 self._count_label.setText("Press Enter to search.")
                 return
         try:
-            scope_ea = idaapi.get_screen_ea() if self._segment_only.isChecked() else None
-            results = SignatureSearcher.from_signature(text).search(scope_ea=scope_ea)
+            scope_ea = self._scope_anchor
+            if scope_ea is None and self._segment_only.isChecked():
+                scope_ea = idaapi.get_screen_ea()
+            if scope_ea is not None and SignatureSearcher._scope_for_ea(scope_ea) is None:
+                self._count_label.setText("Segment unavailable")
+                return
+            # The library may return hits collected before cancellation. The
+            # dialog needs a complete count before reporting uniqueness.
+            services = UIServices.current()
+
+            def check_cancel():
+                if services.cancel_requested():
+                    raise UserCanceledError("Search canceled")
+                return False
+
+            with UIServices.use(dataclasses.replace(services, cancel_requested=check_cancel)):
+                results = SignatureSearcher.from_signature(text).search(scope_ea=scope_ea)
+        except UserCanceledError:
+            self._count_label.setText("Search canceled")
+            return
         except Exception as exc:
             self._count_label.setText(f"Search error: {exc}")
+            return
+        if revision != self._query_revision:
             return
         if results.error:
             self._count_label.setText(results.error)
@@ -6157,6 +6520,7 @@ class SigMakerContent:
             ea = int(match)
             name = _func_name_suffix(ea).strip()
             self._add_row(self._search_tree, ea, f"{ea:#x}", name[1:-1] or "—", None)
+        return results
 
     def _selection_changed(self, tree):
         if tree.selectedItems():
@@ -6214,6 +6578,15 @@ class SigMakerContent:
         """Fill the Create page with format or xref rows."""
         if self._result_tree is None:
             return
+        if self._editor is not None:
+            self._editor.stop()
+            self._editor.widget.hide()
+        self._recent_menu.hide()
+        self._rows.show()
+        self._result_tree.show()
+        self._feedback.show()
+        self._copy_button.show()
+        self._update_context()
         self._status_label.setText(status_text)
         tree = self._result_tree
         tree.clear()
@@ -6226,34 +6599,540 @@ class SigMakerContent:
             tree.setCurrentItem(tree.topLevelItem(0))
 
     def show_signature_result(
-        self, result: "GeneratedSignature", settings: "SigMakerSettings"
+        self, result: "GeneratedSignature", settings: "SigMakerSettings",
+        *, unchecked_range: bool = False,
     ) -> None:
-        if not result.signature:
+        if not result.signature or self._search_only:
             return
-        address = int(result.address) if result.address is not None else None
-        if result.status == GenerationStatus.PARTIAL_ON_CANCEL:
-            status = "Partial signature (NOT unique)"
+        self._unchecked_range = unchecked_range
+        first = self._editor is None
+        if first:
+            self._editor = _SignatureEditor(self)
+            self._create_layout.insertWidget(1, self._editor.widget, 1)
+        self._rows.hide()
+        self._editor.load(result, settings)
+        if result.address is not None:
+            groups = self._editor.groups
+            self._describe_address(int(result.address), groups[0].mode if groups else "")
         else:
-            status = "Signature"
-        if address is not None:
-            status += f" for {result.address}{_func_name_suffix(address)}"
-        status += f" - {settings_summary(settings)}"
-        rows = [
-            (None, label, text, text)
-            for label, text in render_all_formats(result.signature)
-        ]
-        self.show_rows(status, rows)
-        if self._result_tree is not None:
-            preferred = list(SignatureType).index(settings.preferred_format)
-            self._result_tree.setCurrentItem(self._result_tree.topLevelItem(preferred))
+            self._source.setText("Selection")
+        self._editor.widget.show()
         self._refresh_recent()
+        self._recent_menu.setVisible(bool(self._recent_menu.menu().actions()))
+        if first:
+            self._editor.fit()
 
     def _refresh_recent(self) -> None:
         if self._recent_tree is None:
             return
         self._recent_tree.clear()
+        self._recent_menu.setText("Recent")
+        menu = self._recent_menu.menu()
+        menu.clear()
         for ea, text in self._plugin._recent.entries():
+            action = menu.addAction(f"{ea:#x}{_func_name_suffix(ea)}   {text[:40]}")
+            action.triggered.connect(lambda _=False, value=text: self._copy_recent(value))
             self._add_row(self._recent_tree, None, f"{ea:#x}", text, text)
+
+        self._recent_tree.setVisible(bool(self._recent_tree.topLevelItemCount()))
+
+    def _copy_recent(self, text):
+        ok = Clipboard.set_text(text)
+        self._recent_menu.setText("Recent · Copied" if ok else "Recent · Copy failed")
+
+    def _stop_editor(self):
+        if self._editor is not None:
+            self._editor.stop()
+
+
+class _SignatureEditor:
+    """Edit a private mask over the original bytes. Only Copy writes the clipboard."""
+
+    _PAGE_SIZE = 512
+
+    def __init__(self, host):
+        self._host = host
+        W, G, C = host._qt
+        self.widget = W.QWidget()
+        layout = W.QVBoxLayout(self.widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._mono = G.QFont(host._mono)
+        if self._mono.pointSizeF() > 0:
+            self._mono.setPointSizeF(self._mono.pointSizeF() + 2)
+        else:
+            self._mono.setPixelSize(self._mono.pixelSize() + 2)
+        palette = self.widget.palette()
+        dark = (
+            palette.window().color().lightness()
+            < palette.windowText().color().lightness()
+        )
+        self._good = "#74d7ae" if dark else "#126443"
+        self._accent = "#80c1ff" if dark else "#135da5"
+        self._amber = "#ffc271" if dark else "#894600"
+        self._shade = "#493826" if dark else "#fff1d7"
+        self.groups = []
+        self.cells = []
+        self._timer = C.QTimer(self.widget)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(_SEARCH_DEBOUNCE_MS)
+        self._timer.timeout.connect(self._check)
+
+        def row():
+            line = W.QHBoxLayout()
+            layout.addLayout(line)
+            return line
+
+        top = row()
+        self.status = W.QLabel()
+        self.status.setWordWrap(True)
+        self.info = W.QLabel()
+        self.detail = W.QCheckBox("Show operands")
+        self.detail.clicked.connect(self._expand)
+        top.addWidget(self.status, 1)
+        top.addWidget(self.info)
+        top.addWidget(self.detail)
+
+        editor = self
+
+        class Scroll(W.QScrollArea):
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                if editor.groups and not editor.detail.isChecked():
+                    editor._wrap()
+
+        self._area = Scroll()
+        self._area.setWidgetResizable(True)
+        self._area.setFrameShape(W.QFrame.Shape.NoFrame)
+        self._area.setMinimumHeight(78)
+        self._area.setMaximumHeight(240)
+        layout.addWidget(self._area, 1)
+        self._pager = W.QWidget()
+        pager = W.QHBoxLayout(self._pager)
+        pager.setContentsMargins(0, 0, 0, 0)
+        self.previous = self._button("Previous", self._previous_page)
+        self.next = self._button("Next", self._next_page)
+        self._page_label = W.QLabel()
+        pager.addWidget(self._page_label, 1)
+        pager.addWidget(self.previous)
+        pager.addWidget(self.next)
+        layout.addWidget(self._pager)
+        tools = row()
+        self.hint = W.QLabel()
+        self.hint.setSizePolicy(
+            W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred
+        )
+        tools.addWidget(self.hint, 1)
+        self.undo = self._button("Undo", self._undo)
+        self.reset = self._button("Reset", lambda: self._edit(self._initial))
+        tools.addWidget(self.undo)
+        tools.addWidget(self.reset)
+        choices = row()
+        self.formats = []
+        self._buttons = W.QButtonGroup(self.widget)
+        for fmt, label in _FORMAT_LABELS.items():
+            button = self._button(label, lambda fmt=fmt: self._format(fmt))
+            button.setCheckable(True)
+            self._buttons.addButton(button)
+            choices.addWidget(button)
+            self.formats.append(button)
+        choices.addStretch()
+        self.output = W.QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setFont(self._mono)
+        self.output.setFixedHeight(self.output.fontMetrics().lineSpacing() * 3 + 14)
+        layout.addWidget(self.output)
+        actions = row()
+        key = G.QKeySequence(G.QKeySequence.StandardKey.Copy)
+        native = key.toString(G.QKeySequence.SequenceFormat.NativeText)
+        self.feedback = W.QLabel(f"{native}   Copy signature")
+        actions.addWidget(self.feedback, 1)
+        self.find = self._button("Find matches", self._find)
+        self.copy = self._button("Copy", self._copy)
+        self.copy.setStyleSheet(
+            "QPushButton {padding: 5px 12px; border-radius: 4px; font-weight: bold; "
+            f"background: {self._accent}; color: palette(window);}}"
+            "QPushButton:disabled {background: palette(mid); color: palette(windowText);}"
+            "QPushButton:focus, QPushButton:hover {border: 1px solid palette(windowText);}"
+        )
+        actions.addWidget(self.find)
+        actions.addWidget(self.copy)
+        shortcut = getattr(G, "QShortcut", None) or W.QShortcut
+        for key, action in ((key, self._copy), (G.QKeySequence("Ctrl+Z"), self._undo)):
+            binding = shortcut(key, self.widget)
+            binding.setContext(C.Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            binding.activated.connect(action)
+
+    def _button(self, label, action):
+        button = self._host._qt[0].QPushButton(label)
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda _=False: action())
+        return button
+
+    def stop(self):
+        if self._timer.isActive():
+            self._timer.stop()
+            self._status("Edited · unchecked")
+
+    def text(self):
+        return self._text
+
+    def load(self, result, settings):
+        self.stop()
+        self._address = int(result.address) if result.address is not None else None
+        self._scope = self._address if settings.scope_to_segment else None
+        self._count = result.match_count
+        self._partial = result.status == GenerationStatus.PARTIAL_ON_CANCEL
+        self._unchecked = self._address is None or getattr(
+            self._host, "_unchecked_range", False
+        )
+        self._raw = bytes(b.value for b in result.signature)
+        self._initial = frozenset(
+            i for i, b in enumerate(result.signature) if b.is_wildcard
+        )
+        self._mask = self._initial
+        self._trail = []
+        self._anchor = None
+        self._fmt = settings.preferred_format
+        self.detail.setChecked(getattr(settings, "show_operands", False))
+        self._pages = [0]
+        self._pager.setVisible(len(self._raw) > self._PAGE_SIZE)
+        self._show_page()
+        self._render()
+
+    def _next_page(self):
+        self._pages.append(self._page_end)
+        self._show_page()
+
+    def _previous_page(self):
+        self._pages.pop()
+        self._show_page()
+
+    def _show_page(self):
+        # Decode one extra instruction so a page boundary does not turn a
+        # complete instruction into a raw tail. Decoder offsets are page-local.
+        start = self._pages[-1]
+        address = self._address + start if self._address is not None else None
+        length = min(len(self._raw) - start, self._PAGE_SIZE + 16)
+        self.groups = []
+        for group in _instruction_groups(address, length):
+            if group.offset + group.size > self._PAGE_SIZE:
+                break
+            self.groups.append(group)
+        if not self.groups and length:
+            # An unusually large decoded item must still allow forward progress.
+            self.groups = _instruction_groups(None, min(length, self._PAGE_SIZE))
+        self._page_end = start + sum(group.size for group in self.groups)
+        self._page_label.setText(
+            f"Bytes {start + 1}–{self._page_end} of {len(self._raw)}"
+        )
+        self.previous.setEnabled(start > 0)
+        self.next.setEnabled(self._page_end < len(self._raw))
+        self._build()
+        self._paint()
+        self._area.verticalScrollBar().setValue(0)
+        self._area.horizontalScrollBar().setValue(0)
+
+    def _expand(self, checked):
+        self._host._remember_operands(checked)
+        self._build()
+        self._paint()
+        self.fit()
+
+    def fit(self):
+        """Size the floating dialog for the first result or a change of layout."""
+        window = self.widget.window()
+        if not self.groups or not self.widget.isVisible() or not window.layout():
+            return
+        window.layout().activate()
+        height = self._grid.minimumSize().height() + 4
+        if self._grid.minimumSize().width() > self._area.width():
+            height += self._area.horizontalScrollBar().sizeHint().height()
+        height = max(
+            self._area.minimumHeight(), min(height, self._area.maximumHeight())
+        )
+        window.resize(
+            window.width(), max(380, window.height() + height - self._area.height())
+        )
+
+    def _build(self):
+        W, G, C = self._host._qt
+        editor = self
+        detailed = self.detail.isChecked()
+        self.cells = []
+        self._blocks = []
+        panel = W.QWidget()
+        panel.setStyleSheet(
+            """
+            QWidget {background-color: transparent;}
+            QPushButton#byte { border: 1px solid palette(mid); border-radius: 4px;
+                               color: palette(text); background: palette(base); padding: 0; }
+            QPushButton#byte:checked { background: SHADE; color: AMBER; border-color: AMBER; }
+            QPushButton#byte:hover, QPushButton#byte:focus, QPushButton#byte[span="true"] {
+                border: 2px solid ACCENT; }
+            QPushButton#mnemonic { border: none; color: ACCENT; font-weight: bold; padding: 0; }
+            QPushButton#mnemonic:hover, QPushButton#mnemonic:focus { text-decoration: underline; }
+        """.replace("ACCENT", self._accent)
+            .replace("AMBER", self._amber)
+            .replace("SHADE", self._shade)
+        )
+        self._grid = grid = W.QGridLayout(panel)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setVerticalSpacing(6)
+        grid.setHorizontalSpacing(12)
+        grid.setAlignment(C.Qt.AlignmentFlag.AlignTop)
+
+        class Offset(W.QLabel):
+            def mouseDoubleClickEvent(self, event):
+                if editor._address is not None:
+                    idaapi.jumpto(editor._address + self.offset)
+                super().mouseDoubleClickEvent(event)
+
+        class Operand(W.QLabel):
+            def mark(self, on):
+                for cell in self.targets:
+                    cell.setProperty("span", on)
+                    cell.style().unpolish(cell)
+                    cell.style().polish(cell)
+                    cell.update()
+
+            def enterEvent(self, event):
+                self.mark(True)
+                super().enterEvent(event)
+
+            def leaveEvent(self, event):
+                self.mark(False)
+                super().leaveEvent(event)
+
+        class Byte(W.QPushButton):
+            def enterEvent(self, event):
+                editor.hint.setText(self.toolTip())
+                super().enterEvent(event)
+
+            def leaveEvent(self, event):
+                editor._hint()
+                super().leaveEvent(event)
+
+        self._hint()
+        for row, group in enumerate(self.groups):
+            offset = self._pages[-1] + group.offset
+            indices = range(offset, offset + group.size)
+            title = self._button(group.mnemonic, lambda r=indices: self._toggle(r))
+            title.setObjectName("mnemonic")
+            title.setToolTip("Toggle the whole instruction")
+            title.setFont(self._host._mono)
+            off = Offset(f"+{offset:02X}")
+            off.offset = offset
+            off.setFont(self._host._mono)
+            if self._address is not None:
+                off.setToolTip(f"Double-click to jump to {self._address + offset:#x}")
+            line = W.QHBoxLayout()
+            line.setSpacing(3)
+            for i in indices:
+                cell = Byte()
+                cell.setAutoDefault(False)
+                cell.setCheckable(True)
+                cell.setObjectName("byte")
+                cell.setFont(self._mono)
+                cell.setToolTip(
+                    f"+{i:02X}   {self._raw[i]:02X}   ·   {group.mnemonic} {', '.join(group.operands)}"
+                )
+                cell.clicked.connect(lambda _=False, i=i: self._click(i))
+                width = max(32, cell.fontMetrics().horizontalAdvance("00") + 12)
+                cell.setFixedSize(width, 30 if detailed else 36)
+                line.addWidget(cell)
+                self.cells.append(cell)
+            if detailed:
+                line.addStretch()
+                grid.addWidget(off, row, 0)
+                grid.addLayout(line, row, 1)
+                grid.addWidget(title, row, 2)
+                operands = W.QHBoxLayout()
+                for j, text in enumerate(group.operands):
+                    item = Operand()
+                    item.setTextFormat(C.Qt.TextFormat.PlainText)
+                    item.setText(text + ("," if j + 1 < len(group.operands) else ""))
+                    item.setFont(self._host._mono)
+                    span = group.spans[j] if j < len(group.spans) else ()
+                    item.targets = [self.cells[i] for i in span]
+                    operands.addWidget(item)
+                operands.addStretch()
+                grid.addLayout(operands, row, 3)
+                grid.setColumnStretch(3, 1)
+            else:
+                block = W.QWidget(panel)
+                column = W.QVBoxLayout(block)
+                column.setContentsMargins(0, 0, 0, 0)
+                column.setSpacing(3)
+                heading = W.QHBoxLayout()
+                heading.setSpacing(9)
+                heading.addWidget(title)
+                heading.addWidget(off)
+                heading.addStretch()
+                column.addLayout(heading)
+                column.addLayout(line)
+                block.setFixedWidth(block.minimumSizeHint().width())
+                self._blocks.append(block)
+        if not detailed:
+            self._wrap()
+        self._area.setWidget(panel)
+
+    def _wrap(self):
+        # Each row owns its own horizontal layout so instructions can vary in width.
+        while self._grid.count():
+            self._grid.takeAt(0)
+        width = self._area.width() - self._area.verticalScrollBar().sizeHint().width()
+        used = 0
+        for block in self._blocks:
+            size = block.minimumSizeHint().width()
+            if not used or used + size > width:
+                line = self._host._qt[0].QHBoxLayout()
+                line.setSpacing(12)
+                self._grid.addLayout(line, self._grid.count(), 0)
+                line.addStretch()
+                used = 0
+            line.insertWidget(line.count() - 1, block)
+            used += size + line.spacing()
+        self._grid.invalidate()
+
+    def _hint(self):
+        self.hint.setText("Click a byte to toggle it. Shift-click for a range.")
+
+    def _click(self, index):
+        W, _, C = self._host._qt
+        first = index
+        if (
+            self._anchor is not None
+            and W.QApplication.keyboardModifiers() & C.Qt.KeyboardModifier.ShiftModifier
+        ):
+            first = self._anchor
+        self._anchor = index
+        self._toggle(range(min(first, index), max(first, index) + 1))
+
+    def _toggle(self, indices):
+        selected = frozenset(indices)
+        self._edit(
+            self._mask - selected if selected <= self._mask else self._mask | selected
+        )
+
+    def _edit(self, mask):
+        self._trail.append(self._mask)
+        self._mask = mask
+        self._render()
+
+    def _undo(self):
+        if self._trail:
+            self._mask = self._trail.pop()
+            self._anchor = None
+            self._render()
+
+    def _paint(self):
+        for i, cell in enumerate(self.cells, self._pages[-1]):
+            wildcard = i in self._mask
+            cell.setChecked(wildcard)
+            cell.setText("?" if wildcard else f"{self._raw[i]:02X}")
+            cell.setAccessibleName(
+                f"Byte {i + 1}, {self._raw[i]:02X}" + (", wildcard" if wildcard else "")
+            )
+
+    def _format(self, fmt):
+        self._fmt = fmt
+        self.formats[list(SignatureType).index(fmt)].setChecked(True)
+        self._text = format(self._signature, fmt.value)
+        preview = self._text if len(self._text) <= 8192 else self._text[:8192] + "…"
+        self.output.setPlainText(preview)
+        self.copy.setText("Copy " + _FORMAT_LABELS[fmt])
+
+    def _render(self):
+        self.stop()
+        self._paint()
+        self._signature = Signature(
+            SignatureByte(v, i in self._mask) for i, v in enumerate(self._raw)
+        )
+        self._format(self._fmt)
+        fixed = len(self._raw) - len(self._mask)
+        n = len(self._mask)
+        self.info.setText(
+            f"{len(self._raw)} bytes  ·  {n} wildcard" + ("s" if n != 1 else "")
+        )
+        self.undo.setEnabled(bool(self._trail))
+        self.reset.setEnabled(self._mask != self._initial)
+        self.copy.setEnabled(bool(fixed))
+        self.find.setEnabled(bool(fixed))
+        if not fixed:
+            self._status("Keep a fixed byte")
+        elif self._mask == self._initial:
+            if self._partial:
+                count = self._count
+                self._status(
+                    "Not unique"
+                    if count is None
+                    else f"{count} matches" + self._suffix()
+                )
+            elif self._unchecked:
+                self._status("Unchecked selection")
+            else:
+                self._status("Unique" + self._suffix())
+        elif (
+            len(self._raw) > self._PAGE_SIZE
+            or not self._host._auto_search_ok
+            or fixed < _SEARCH_MIN_DEFINED_BYTES
+        ):
+            self._status("Use Find matches to check")
+        else:
+            self._status("Checking…")
+            self._timer.start()
+
+    def _suffix(self):
+        return " in segment" if self._scope is not None else " in database"
+
+    def _status(self, text):
+        color = (
+            self._good
+            if text.startswith("Unique") and not self._partial
+            else self._amber
+        )
+        self.status.setStyleSheet(f"color: {color}; font-weight: bold;")
+        self.status.setText(("Partial · " if self._partial else "") + text)
+
+    def _check(self):
+        try:
+            scope = SignatureSearcher._scope_for_ea(self._scope)
+            if self._scope is not None and scope is None:
+                self._status("Segment unavailable")
+                return
+            # Live checks cannot open a progress box on every edit.
+            quiet = dataclasses.replace(
+                UIServices.current(),
+                progress=_null_progress,
+                replace_progress_message=_ignore_progress_message,
+            )
+            with UIServices.use(quiet):
+                hits = SignatureSearcher.find_all(
+                    format(self._signature, "ida"),
+                    scope=scope,
+                    skip_more_than_one=True,
+                    raise_on_cancel=True,
+                )
+        except Exception:
+            self._status("Check unavailable")
+            return
+        if not hits:
+            message = "0 matches"
+        elif len(hits) > 1:
+            message = "2+ matches"
+        else:
+            message = "Unique" if int(hits[0]) == self._address else "1 match elsewhere"
+        self._status(message + self._suffix())
+
+    def _find(self):
+        self.stop()
+        self._host._find_edited(format(self._signature, "ida"), self._scope)
+
+    def _copy(self):
+        if self.copy.isEnabled():
+            self.copy.setText(
+                "Copied" if Clipboard.set_text(self.text()) else "Copy failed"
+            )
 
 
 class SigMakerDialog:
@@ -6301,9 +7180,11 @@ class SigMakerDialog:
         dialog.setAttribute(attr)
         modal._content.build(dialog)
         dialog.finished.connect(modal._content._search_timer.stop)
-        dialog.finished.connect(lambda *_: cls._clear(modal))
-        dialog.destroyed.connect(lambda *_: cls._clear(modal))
-        dialog.resize(640, 380)
+        dialog.finished.connect(modal._content._stop_editor)
+        owner = weakref.ref(modal)
+        dialog.finished.connect(lambda *_: cls._clear(owner()))
+        dialog.destroyed.connect(lambda *_: cls._clear(owner()))
+        dialog.resize(640, 320 if plugin._recent.entries() else 190)
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
@@ -6320,9 +7201,10 @@ class SigMakerDialog:
         self._content.show_rows(status_text, rows)
 
     def show_signature_result(
-        self, result: "GeneratedSignature", settings: "SigMakerSettings"
+        self, result: "GeneratedSignature", settings: "SigMakerSettings",
+        *, unchecked_range: bool = False,
     ) -> None:
-        self._content.show_signature_result(result, settings)
+        self._content.show_signature_result(result, settings, unchecked_range=unchecked_range)
 
     def focus_search(self) -> None:
         self._content.focus_search()
@@ -6362,8 +7244,9 @@ class SigMakerSearchDialog:
         dialog.setAttribute(attr)
         instance._content.build(dialog)
         dialog.finished.connect(instance._content._search_timer.stop)
-        dialog.finished.connect(lambda *_: cls._clear(instance))
-        dialog.destroyed.connect(lambda *_: cls._clear(instance))
+        owner = weakref.ref(instance)
+        dialog.finished.connect(lambda *_: cls._clear(owner()))
+        dialog.destroyed.connect(lambda *_: cls._clear(owner()))
         dialog.resize(560, 360)
         dialog.show()
         dialog.raise_()
@@ -7054,6 +7937,16 @@ class SigMakerPlugin(idaapi.plugin_t):
         if surface is not None:
             surface.show_signature_result(result, settings)
 
+    def _publish_range(self, result: GeneratedSignature, start: int) -> None:
+        # Selections have an origin for decoding, but no uniqueness guarantee.
+        surface = self._result_surface()
+        if surface is not None:
+            surface.show_signature_result(
+                dataclasses.replace(result, address=Match(start)),
+                self._settings_store.load(),
+                unchecked_range=True,
+            )
+
     def _print_other_formats(
         self, result: GeneratedSignature, cfg: SigMakerConfig
     ) -> None:
@@ -7105,7 +7998,7 @@ class SigMakerPlugin(idaapi.plugin_t):
 
     def _do_copy_selection(self, cfg: SigMakerConfig) -> None:
         start, end = self.get_selected_addresses(idaapi.get_current_viewer())
-        if start and end:
+        if start is not None and end is not None and end > start:
             with ProgressDialog(
                 "Copy selected code\n\n"
                 "Building a signature for the selected address "
@@ -7115,7 +8008,7 @@ class SigMakerPlugin(idaapi.plugin_t):
                 signature = SignatureMaker().make_signature(start, cfg, end=end)
             signature.display(cfg)
             self._print_other_formats(signature, cfg)
-            self._publish_to_panel(signature, self._settings_store.load())
+            self._publish_range(signature, start)
         else:
             idaapi.msg("Select a range to copy the code!\n")
 
@@ -7220,7 +8113,7 @@ class SigMakerPlugin(idaapi.plugin_t):
                 )
             signature.display(config)
             self._print_other_formats(signature, config)
-            self._publish_to_panel(signature, self._settings_store.load())
+            self._publish_range(signature, start_ea)
             self._report_uniqueness(signature, config, scope_ea=start_ea)
 
     def _action_pseudocode_function_sig(self, ctx=None) -> None:

@@ -853,6 +853,11 @@ class TestX86MinimalSignatureFixture(OperandFixtureIntegrationTest):
         )
         return self._signature_for_instruction(target_ea, instruction)
 
+    def test_instruction_group_rip_relative_lea(self):
+        group, = sigmaker._instruction_groups(self._function_eas()[0], 7)
+        self.assertEqual((group.mode, group.mnemonic.upper()), ("x86-64", "LEA"))
+        self.assertEqual(group.spans, ((2,), (2, 3, 4, 5, 6)))
+
     def test_wildcarded_rip_relative_prefix_is_shared(self):
         function_eas = self._function_eas()
         self.assertTrue(all(idaapi.get_func(ea) is not None for ea in function_eas))
@@ -932,6 +937,12 @@ class TestThumbCombinedImmediateFixture(OperandFixtureIntegrationTest):
         ea, instruction = self._combined_instruction()
         with sigmaker.WildcardPolicy.use(policy):
             return self._signature_for_instruction(ea, instruction)
+
+    def test_instruction_group_keeps_combined_thumb_item(self):
+        ea, instruction = self._combined_instruction()
+        group, = sigmaker._instruction_groups(ea, instruction.size)
+        self.assertEqual((group.mode, group.size), ("Thumb", 4))
+        self.assertEqual(group.spans, ((1, 2), (0, 2, 3)))
 
     def test_ida_combines_movs_and_lsls_as_non_offset_immediate(self):
         ea, instruction = self._combined_instruction()
@@ -1089,6 +1100,14 @@ class TestAArch64StructOffsetFixture(OperandFixtureIntegrationTest):
         self.assertEqual(
             self._signatures(False, False), [row[3] for row in self._instructions]
         )
+
+    def test_instruction_group_aarch64_fields(self):
+        base = idc.get_name_ea_simple("sigmaker_aarch64_struct_offsets")
+        mov, add, load = sigmaker._instruction_groups(base, 12)
+        self.assertEqual((mov.mode, mov.mnemonic.upper()), ("AArch64", "MOV"))
+        self.assertEqual(mov.spans, ((0,), (0, 1, 2)))
+        self.assertEqual(add.spans, ((4,), (4, 5), (6,)))
+        self.assertEqual(load.spans, ((8,), (8, 9, 10)))
 
     def test_struct_offsets_only(self):
         self.assertEqual(

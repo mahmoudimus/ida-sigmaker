@@ -37,6 +37,7 @@ class QtTests(unittest.TestCase):
             name: MagicMock()
             for name in ("idaapi", "ida_allins", "ida_registry", "idc")
         }
+        mocks["idaapi"].plugin_t = object
         mocks["idaapi"].get_kernel_version.return_value = KERNEL
         mocks["idaapi"].get_first_seg.return_value = None
         with patch.dict(sys.modules, mocks, qt_sigmaker=cls.sm):
@@ -56,6 +57,182 @@ class QtTests(unittest.TestCase):
         self.ui.show_rows("Fixture", [(None, "IDA", "48 8B 01", "48 8B 01")])
         self.dialog.show()
         self.app.processEvents()
+
+    def test_editor_scope_tracks_original_segment_until_query_changes(self):
+        sm, ui = self.sm, self.ui
+        sm.idaapi.get_screen_ea.return_value = 0x5000
+        with patch.object(sm.SignatureSearcher, "from_signature") as factory:
+            search = factory.return_value.search
+            search.return_value = sm.SearchResults([], "48 8B 01")
+            ui._find_edited("48 8B 01", 0x1000)
+            self.assertEqual(ui._tabs.currentIndex(), 1)
+            search.assert_called_once_with(scope_ea=0x1000)
+            ui.run_search(force=True)
+            search.assert_called_with(scope_ea=0x1000)
+            ui._search_edit.setText("90 CC 90")
+            ui.run_search(force=True)
+            search.assert_called_with(scope_ea=0x5000)
+            ui._find_edited("48 8B 01", 0x1000)
+            ui._find_edited("48 8B 01", None)
+            self.assertEqual(ui._segment_only.text(), "Current segment only")
+            search.assert_called_with(scope_ea=None)
+
+    def test_remember_operands_preserves_existing_settings(self):
+        sm, ui = self.sm, self.ui
+        store = ui._plugin._settings_store
+        store.save(sm.SigMakerSettings(scope_to_segment=True))
+        self.assertFalse(store.load().show_operands)
+        ui._remember_operands(True)
+        restored = sm.SigMakerSettings.from_json(store.load().to_json())
+        self.assertTrue(restored.show_operands)
+        self.assertTrue(restored.scope_to_segment)
+
+    def test_range_publication_keeps_input_and_history_unchanged(self):
+        sm = self.sm
+        plugin = sm.SigMakerPlugin()
+        plugin._recent = sm.RecentSignatures()
+        plugin._settings_store = sm.InMemorySettingsStore()
+        result = sm.GeneratedSignature(sm.Signature([sm.SignatureByte(0x90, False)]))
+        with patch.object(plugin, "_result_surface") as surface:
+            plugin._publish_range(result, 0)
+            call = surface.return_value.show_signature_result.call_args
+            self.assertEqual(int(call.args[0].address), 0)
+            self.assertTrue(call.kwargs["unchecked_range"])
+        self.assertIsNone(result.address)
+        self.assertFalse(plugin._recent.entries())
+
+    def test_editor_partial_range_and_dialog_close(self):
+        sm = self.sm
+        with patch.object(sm.SigMakerDialog, "available", return_value=True):
+            surface = sm.SigMakerDialog.show(self.ui._plugin)
+        ui = surface._content
+        settings = sm.SigMakerSettings(scope_to_segment=True)
+        sig = sm.Signature(sm.SignatureByte(n, False) for n in range(6))
+        partial = sm.GeneratedSignature(
+            sig, sm.Match(0x1234), sm.GenerationStatus.PARTIAL_ON_CANCEL
+        )
+        surface.show_signature_result(partial, settings)
+        editor = ui._editor
+        self.assertIn("Partial", editor.status.text())
+        self.assertTrue(ui._rows.isHidden())
+        self.assertEqual(editor.text(), format(sig, "ida"))
+        ui._recent_menu.menu().actions()[0].trigger()
+        self.assertEqual(self.app.clipboard().text(), "AA BB CC")
+        surface.show_signature_result(
+            sm.GeneratedSignature(sig, sm.Match(0)), settings, unchecked_range=True
+        )
+        self.assertIn("Unchecked", editor.status.text())
+        self.assertEqual(editor._scope, 0)
+        editor.cells[0].click()
+        self.assertTrue(editor._timer.isActive())
+        surface._dialog.close()
+        self.assertFalse(editor._timer.isActive())
+        self.assertIsNone(sm.SigMakerDialog.shown())
+
+    def test_mapped_data_defaults_to_xrefs_unless_selected(self):
+        api, ui = self.sm.idaapi, self.ui
+        with (
+            patch.object(
+                api, "read_range_selection", return_value=(False, 0, 0)
+            ) as selection,
+            patch.object(api, "is_mapped", return_value=True) as mapped,
+            patch.object(api, "is_data", return_value=True),
+            patch.object(api, "is_code", return_value=False),
+        ):
+            ui._update_context()
+            self.assertEqual(ui._generate.text(), "From xrefs")
+            ui._generate.click()
+            ui._plugin._action_create_xrefs.assert_called_once_with()
+            selection.return_value = (True, 0, 8)
+            ui._generate.click()
+            ui._plugin._action_copy_selection.assert_called_once_with()
+            selection.return_value = (False, 0, 0)
+            mapped.return_value = False
+            ui._generate.click()
+            ui._plugin._action_create_cursor.assert_called_once_with()
+
+    def test_empty_window_hides_history_and_grows_for_search(self):
+        sm = self.sm
+        self.ui._plugin._recent = sm.RecentSignatures()
+        with patch.object(sm.SigMakerDialog, "available", return_value=True):
+            surface = sm.SigMakerDialog.show(self.ui._plugin)
+        self.addCleanup(surface._dialog.close)
+        ui = surface._content
+        self.assertTrue(ui._recent_tree.isHidden())
+        self.assertTrue(ui._copy_button.isHidden())
+        self.assertLess(surface._dialog.height(), 250)
+        ui.focus_search()
+        self.assertGreaterEqual(surface._dialog.height(), 350)
+
+    def test_find_updates_only_completed_current_editor_counts(self):
+        sm, ui = self.sm, self.ui
+        sig = sm.Signature(sm.SignatureByte(n, False) for n in range(4))
+        result = sm.GeneratedSignature(sig, sm.Match(0x1234))
+        ui.show_signature_result(result, sm.SigMakerSettings(), unchecked_range=True)
+        editor = ui._editor
+        with patch.object(sm.SignatureSearcher, "from_signature") as factory:
+            search = factory.return_value.search
+            search.return_value = sm.SearchResults(
+                [sm.Match(i) for i in range(3)], editor.text()
+            )
+            editor.find.click()
+            self.assertIn("3 matches", editor.status.text())
+            search.return_value = sm.SearchResults([sm.Match(0)], editor.text())
+            editor.find.click()
+            self.assertIn("1 match elsewhere", editor.status.text())
+
+            def cancel(**kwargs):
+                sm.UIServices.current().cancel_requested()
+                return sm.SearchResults([sm.Match(0x1234)], editor.text())
+
+            search.side_effect = cancel
+            with sm.UIServices.use(sm.UIServices(cancel_requested=lambda: True)):
+                editor.find.click()
+            self.assertIn("cancel", ui._count_label.text().lower())
+            self.assertNotIn("Unique", editor.status.text())
+
+            def change_query(**kwargs):
+                ui._search_edit.setText("90 90")
+                return sm.SearchResults([sm.Match(0x1234)], editor.text())
+
+            search.side_effect = change_query
+            editor.find.click()
+            self.assertNotIn("Unique", editor.status.text())
+            self.assertEqual(ui._search_tree.topLevelItemCount(), 0)
+
+    def test_primary_generation_uses_active_selection(self):
+        sm, ui = self.sm, self.ui
+        with patch.object(sm.idaapi, "read_range_selection", return_value=(True, 0, 8)):
+            ui._update_context()
+            ui._generate.click()
+            ui._plugin._action_copy_selection.assert_called_once_with()
+        with patch.object(
+            sm.idaapi, "read_range_selection", return_value=(False, 0, 0)
+        ):
+            ui._update_context()
+            ui._generate.click()
+            ui._plugin._action_create_cursor.assert_called_once_with()
+
+    def test_split_actions_and_xref_activation(self):
+        ui = self.ui
+        actions = ui._generate.menu().actions()
+        for action, method in zip(
+            actions,
+            (
+                "_action_create_cursor",
+                "_action_create_function",
+                "_action_create_xrefs",
+                "_action_copy_selection",
+            ),
+        ):
+            action.trigger()
+            getattr(ui._plugin, method).assert_called_once_with()
+        self.assertEqual(len(actions), 4)
+        ui.show_rows("Xrefs", [(0x1200, "0x1200", "2 bytes", "AA CC")])
+        ui._copy_button.click()
+        self.assertEqual(self.app.clipboard().text(), "AA CC")
+        QTest.keyClick(ui._result_tree, Qt.Key.Key_Return)
+        self.sm.idaapi.jumpto.assert_called_once_with(0x1200)
 
     def test_copy_tracks_last_click(self):
         ui = self.ui

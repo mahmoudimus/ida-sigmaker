@@ -35,8 +35,8 @@ import ida_registry
 import idaapi
 import idc
 
-_IDA_IS_IDAQ = idaapi.is_idaq
-_IDA_WARNING = idaapi.warning
+_IDA_IS_IDAQ = getattr(idaapi, "is_idaq", None)
+_IDA_WARNING = getattr(idaapi, "warning", None)
 
 __author__ = "mahmoudimus"
 __version__ = "1.17.2"

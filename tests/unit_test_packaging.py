@@ -159,13 +159,17 @@ class TestCoverageConfiguration(unittest.TestCase):
             workflow,
         )
         self.assertIn(
-            "-m unittest tests.unit_test_sigmaker tests.unit_test_packaging -v",
+            "-m unittest tests.unit_test_sigmaker tests.unit_test_packaging "
+            "tests.unit_test_project tests.unit_test_project_storage "
+            "tests.unit_test_embedder -v",
             workflow,
         )
         self.assertIn(
             "python -m unittest tests.integration_test_sigmaker -v",
             workflow,
         )
+        self.assertIn("python -m unittest tests.integration_test_project -v", workflow)
+        self.assertIn("tests.unit_test_project_qt", workflow)
         self.assertIn(
             "coverage combine .coverage.unit .coverage.integration.*",
             workflow,

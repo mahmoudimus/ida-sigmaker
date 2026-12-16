@@ -68,7 +68,7 @@ jobs:
                   python -m venv "$RUNNER_TEMP/qt"
                   echo "$RUNNER_TEMP/qt/bin" >> "$GITHUB_PATH"
                   "$RUNNER_TEMP/qt/bin/python" -m pip install "${{ matrix.package }}"
-            - name: Verify both test modules loaded the selected binding
+            - name: Verify UI tests loaded the selected binding
               run: |
                   python - <<'PY'
                   from ${{ matrix.binding }}.QtWidgets import QApplication
@@ -76,8 +76,10 @@ jobs:
                   if unit_test_qt.QApplication is not QApplication or unit_test_editor.W.QApplication is not QApplication:
                       raise SystemExit("Unexpected or missing Qt binding")
                   PY
-            - name: Test instruction groups, windows and editor
-              run: python -m unittest tests.unit_test_instruction_groups tests.unit_test_qt tests.unit_test_editor
+            - name: Test instruction groups, windows, editor and Project
+              run: >-
+                  python -m unittest tests.unit_test_instruction_groups tests.unit_test_qt
+                  tests.unit_test_editor tests.unit_test_project_qt
 
     unit-tests:
         runs-on: ubuntu-24.04
@@ -142,8 +144,9 @@ jobs:
                       ulimit -v 2097152
                       set -e
                       pip install coverage tomli
-                      coverage run --branch --source=src --data-file=.coverage.unit -m unittest tests.unit_test_sigmaker tests.unit_test_packaging -v
+                      coverage run --branch --source=src --data-file=.coverage.unit -m unittest tests.unit_test_sigmaker tests.unit_test_packaging tests.unit_test_project tests.unit_test_project_storage tests.unit_test_embedder -v
                       python -m unittest tests.integration_test_sigmaker -v
+                      python -m unittest tests.integration_test_project -v
                       coverage combine .coverage.unit .coverage.integration.*
                       coverage report -m --fail-under=90
                       coverage xml -o coverage.xml

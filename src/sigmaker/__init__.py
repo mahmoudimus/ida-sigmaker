@@ -4841,6 +4841,308 @@ class BatchSignatureSearcher:
         )
 
 
+_PROJECT_MAX_BYTES = 4 * 1024 * 1024
+_PROJECT_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,254}")
+
+
+def _project_context() -> tuple[str, str]:
+    source = architecture = "Unknown"
+    with contextlib.suppress(AttributeError, RuntimeError):
+        source = idaapi.get_root_filename() or source
+    with contextlib.suppress(AttributeError, RuntimeError):
+        digest = idaapi.retrieve_input_file_md5()
+        if isinstance(digest, bytes) and len(digest) == 16:
+            source = f"{source} ({digest.hex()})"
+    with contextlib.suppress(AttributeError, RuntimeError):
+        architecture = _instruction_mode(idaapi.inf_get_min_ea()) or architecture
+    return str(source), str(architecture)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ProjectEntry:
+    name: str
+    pattern: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _SignatureProject:
+    name: str
+    source: str
+    architecture: str
+    entries: tuple[_ProjectEntry, ...]
+
+    def _validate(self) -> None:
+        for field in (self.name, self.source, self.architecture):
+            if (
+                not isinstance(field, str)
+                or len(field) > 512
+                or not field.isprintable()
+            ):
+                raise ValueError("Invalid project metadata")
+        if not self.name.strip() or len(self.entries) > 10000:
+            raise ValueError("Expected a named project with at most 10000 entries")
+        for i, entry in enumerate(self.entries, 1):
+            if not isinstance(entry.name, str) or not _PROJECT_NAME.fullmatch(
+                entry.name
+            ):
+                raise ValueError(f"Invalid name at entry {i}")
+            pattern = entry.pattern
+            if (
+                not isinstance(pattern, str)
+                or len(pattern) > 16384
+                or not pattern.isprintable()
+            ):
+                raise ValueError(f"Invalid pattern at entry {i}")
+            SignatureSearcher._parse_search_signature(pattern)
+
+    def to_bytes(self) -> bytes:
+        self._validate()
+        data = json.dumps({"version": 1, **dataclasses.asdict(self)}, indent=2).encode()
+        if len(data) > _PROJECT_MAX_BYTES:
+            raise ValueError("Project exceeds 4 MiB")
+        return data
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "_SignatureProject":
+        if len(data) > _PROJECT_MAX_BYTES:
+            raise ValueError("Project exceeds 4 MiB")
+        try:
+            obj = json.loads(data.decode("utf-8-sig"))
+        except RecursionError as exc:
+            raise ValueError("Project nesting too deep") from exc
+        if (
+            not isinstance(obj, dict)
+            or type(obj.get("version")) is not int
+            or obj["version"] != 1
+        ):
+            raise ValueError("Expected a version 1 SigMaker project")
+        entries = obj.get("entries")
+        if not isinstance(entries, list) or len(entries) > 10000:
+            raise ValueError("Invalid project entry list")
+        source = obj.get("source")
+        if type(source) is int:
+            source = str(source)
+        try:
+            project = cls(
+                obj["name"],
+                source,
+                obj["architecture"],
+                tuple(_ProjectEntry(**e) for e in entries),
+            )
+        except (TypeError, KeyError) as exc:
+            raise ValueError("Malformed project") from exc
+        project._validate()
+        return project
+
+    @classmethod
+    def from_table(cls, text: str) -> "_SignatureProject":
+        if len(text.encode()) > _PROJECT_MAX_BYTES:
+            raise ValueError("Table exceeds 4 MiB")
+        entries = []
+        for searcher in SignatureSearcher.from_many(text):
+            if not searcher.name:
+                raise ValueError(
+                    f"Expected name = pattern on line {searcher.source_line}"
+                )
+            _, pattern = searcher._parse_search_signature(searcher.input_signature)
+            entries.append(_ProjectEntry(searcher.name, pattern))
+        if not entries:
+            raise ValueError("No named signatures")
+        project = cls("Imported", *_project_context(), tuple(entries))
+        project._validate()
+        return project
+
+    def table(self) -> str:
+        self._validate()
+        return "\n".join(f"{e.name} = {e.pattern}" for e in self.entries)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ProjectRow:
+    entry: _ProjectEntry
+    matches: tuple[int, ...]
+    current_name: str
+    status: str
+    reason: str
+    target: tuple[str, str]
+
+    def eligible(self, override: bool) -> bool:
+        return self.status == "Unique" and (
+            self.reason == "Ready" or (override and self.reason == "Keep existing name")
+        )
+
+
+def _resolve_project(project: _SignatureProject) -> list[_ProjectRow]:
+    if not project.entries:
+        return []
+    batch = BatchSignatureSearcher(
+        "",
+        [
+            SignatureSearcher.from_signature(e.pattern, name=e.name)
+            for e in project.entries
+        ],
+    ).search()
+    names: dict[str, int] = {}
+    addresses: dict[int, int] = {}
+    for entry, result in zip(project.entries, batch.results, strict=True):
+        names[entry.name] = names.get(entry.name, 0) + 1
+        if len(result.matches) == 1:
+            ea = result.matches[0].address
+            addresses[ea] = addresses.get(ea, 0) + 1
+
+    target = _project_context()
+    rows = []
+    for entry, result in zip(project.entries, batch.results, strict=True):
+        matches = tuple(m.address for m in result.matches)
+        current = ""
+        if result.error:
+            status, reason = "Invalid", result.error
+        elif not matches:
+            status, reason = "Missing", "No matches"
+        elif len(matches) > 1:
+            status, reason = "Ambiguous", "Multiple matches"
+        else:
+            ea = matches[0]
+            status = "Unique"
+            flags = idaapi.get_full_flags(ea)
+            current = idaapi.get_name(ea) or ""
+            if names[entry.name] > 1:
+                reason = "Duplicate name"
+            elif addresses[ea] > 1:
+                reason = "Address conflict"
+            elif (
+                ea == idaapi.BADADDR
+                or not idaapi.is_mapped(ea)
+                or idaapi.is_tail(flags)
+            ):
+                reason = "Invalid target"
+            elif not _PROJECT_NAME.fullmatch(entry.name) or not idaapi.is_uname(
+                entry.name
+            ):
+                reason = "Invalid name"
+            elif current == entry.name:
+                reason = "Already named"
+            elif idaapi.get_name_ea(idaapi.BADADDR, entry.name) != idaapi.BADADDR:
+                reason = "Name in use"
+            elif idaapi.has_user_name(flags):
+                reason = "Keep existing name"
+            else:
+                reason = "Ready"
+        rows.append(_ProjectRow(entry, matches, current, status, reason, target))
+    return rows
+
+
+def _reviewed_rows(
+    project: _SignatureProject,
+    rows: list[_ProjectRow],
+    indices: list[int],
+    override: bool,
+) -> list[_ProjectRow]:
+    if (
+        not indices
+        or len(set(indices)) != len(indices)
+        or any(type(i) is not int or not 0 <= i < len(rows) for i in indices)
+    ):
+        raise ValueError("Select eligible project rows")
+    selected = [rows[i] for i in indices]
+    if any(not row.eligible(override) for row in selected):
+        raise ValueError("Selection contains blocked renames")
+    if rows != _resolve_project(project):
+        raise ValueError("Project results changed. Resolve and review again.")
+    return selected
+
+
+def _apply_project_renames(
+    project: _SignatureProject,
+    rows: list[_ProjectRow],
+    indices: list[int],
+    override: bool,
+) -> str:
+    selected = _reviewed_rows(project, rows, indices, override)
+    for count, row in enumerate(selected):
+        ea = row.matches[0]
+        if not idaapi.set_name(ea, row.entry.name, idaapi.SN_CHECK | idaapi.SN_NOWARN):
+            return f"Renamed {count} of {len(selected)}. IDA rejected {row.entry.name} at {ea:#x}."
+    return f"Renamed {len(selected)} of {len(selected)}."
+
+
+def _project_script(
+    project: _SignatureProject,
+    rows: list[_ProjectRow],
+    indices: list[int],
+    override: bool,
+) -> str:
+    selected = _reviewed_rows(project, rows, indices, override)
+    digest = idaapi.retrieve_input_file_md5()
+    if not isinstance(digest, bytes) or len(digest) != 16:
+        raise ValueError("Cannot identify target input file")
+    plan = []
+    for row in selected:
+        _, normalized = SignatureSearcher._parse_search_signature(row.entry.pattern)
+        image, mask = _masked_signature_bytes(normalized)
+        plan.append(
+            (
+                row.matches[0],
+                row.entry.name,
+                row.current_name,
+                row.reason == "Keep existing name",
+                image,
+                mask,
+            )
+        )
+    statements = ",\n    ".join(map(repr, plan))
+    return f"""# SigMaker reviewed renames for IDAPython 9.x
+# Each row records address, new name, previous name, explicit user-name
+# replacement approval, signature bytes and bit mask. Review before running.
+import idaapi as ida
+
+plan = [
+    {statements},
+]
+if ida.retrieve_input_file_md5() != {digest!r}:
+    raise RuntimeError("Different input file")
+
+# Preflight the entire selection before changing any names.
+start, end = ida.inf_get_min_ea(), ida.inf_get_max_ea()
+flags = ida.BIN_SEARCH_FORWARD | ida.BIN_SEARCH_CASE | ida.BIN_SEARCH_NOBREAK
+search = getattr(ida, "bin_search", None) or ida.bin_search3
+for ea, name, old, approved, image, mask in plan:
+    # Compile whole-byte wildcards, then verify partial nibbles separately.
+    pattern = " ".join(f"{{b:02X}}" if m == 255 else "?" for b, m in zip(image, mask))
+    binary = ida.compiled_binpat_vec_t()
+    ida.parse_binpat_str(binary, start, pattern, 16)
+    if binary.empty():
+        raise RuntimeError("Cannot compile signature: " + name)
+    partial = [i for i, m in enumerate(mask) if m not in (0, 255)]
+    cursor = start
+    found = False
+    while cursor < end:
+        hit, _ = search(cursor, end, binary, flags)
+        if hit == ida.BADADDR:
+            break
+        if hit < cursor or hit >= end:
+            raise RuntimeError("Invalid search result: " + name)
+        cursor = hit + 1
+        if any(ida.get_byte(hit + i) & mask[i] != image[i] for i in partial):
+            continue
+        if hit != ea:
+            raise RuntimeError("Signature moved or ambiguous: " + name)
+        found = True
+    if not found:
+        raise RuntimeError("Signature no longer unique at reviewed address: " + name)
+    state = ida.get_full_flags(ea)
+    if (not ida.is_mapped(ea) or ida.is_tail(state) or not ida.is_uname(name)
+            or (ida.get_name(ea) or "") != old or bool(ida.has_user_name(state)) != approved
+            or ida.get_name_ea(ida.BADADDR, name) != ida.BADADDR):
+        raise RuntimeError("Rename conflict: " + name)
+
+for count, (ea, name, *_) in enumerate(plan):
+    if not ida.set_name(ea, name, ida.SN_CHECK | ida.SN_NOWARN):
+        raise RuntimeError(f"Stopped after {{count}} renames at {{ea:#x}}")
+print(f"Renamed {{len(plan)}} entries")
+"""
+
+
 # ---------------------------------------------------------------------------
 # Cross-build signatures (issue #100)
 #

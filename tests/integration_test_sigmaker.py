@@ -795,6 +795,28 @@ class OpenedFixtureIntegrationTest(CoveredIntegrationTest):
             super().tearDownClass()
 
 
+class TestProjectRenameFixture(OpenedFixtureIntegrationTest):
+    _fixture_parts = ("bin", "test_binary.exe")
+
+    def test_export_and_apply_in_disposable_database(self):
+        pattern = "41 57 41 56 41 55 41 54 55"
+        project = sigmaker._SignatureProject.from_table(f"ReviewedExport = {pattern}")
+        rows = sigmaker._resolve_project(project)
+        self.assertTrue(rows[0].eligible(True), rows)
+        ea, = rows[0].matches
+        script = sigmaker._project_script(project, rows, [0], True)
+        exec(script, {})
+        self.assertEqual(idaapi.get_name(ea), "ReviewedExport")
+        with self.assertRaises(RuntimeError):
+            exec(script, {})
+
+        project = sigmaker._SignatureProject.from_table(f"ReviewedApply = {pattern}")
+        rows = sigmaker._resolve_project(project)
+        self.assertFalse(rows[0].eligible(False))
+        sigmaker._apply_project_renames(project, rows, [0], True)
+        self.assertEqual(idaapi.get_name(ea), "ReviewedApply")
+
+
 class OperandFixtureIntegrationTest(OpenedFixtureIntegrationTest):
     """Shared decoded-instruction assertions for operand fixtures."""
 

@@ -178,17 +178,20 @@ Sigmaker lets you create unique patterns to track important parts of a program, 
 
 ## Usage
 
-In disassembly view, select a line you want to generate a signature for, and press
-**CTRL+ALT+S**:
-![](./assets/gen_signature.png)
+In the disassembly view, place the cursor on an instruction and press
+**Ctrl-Alt-S**. SigMaker generates a unique signature immediately, prints it
+in IDA's Output window and copies your preferred format to the clipboard.
 
-*OR* *Right-Click* and select *SigMaker*:
-![](./assets/right_click.png)
+Open **Edit → Plugins → Signature Maker (py)** to inspect results in a floating
+window. The **Create** tab offers **At cursor**, **In function** (the shortest
+unique signature in the current function), **From xrefs** and **Copy selection**.
+The **Search** tab keeps its matches separate, so you can return to **Create**
+without losing the generated signature.
 
-The generated signature will be printed to the output console, **as well as copied to the clipboard**:
-![](./assets/output_sig.png)
-
-___
+To copy a different format, double-click its row or select it and use the copy
+button. Both copy the entire signature even when the column is too narrow to
+show it. **Recent signatures** also lists signatures generated with **Ctrl-Alt-S**
+while the window was closed.
 
 | Signature type | Example preview |
 | --- | ----------- |
@@ -197,24 +200,27 @@ ___
 | C Byte Array Signature + String mask | `\xE8\x00\x00\x00\x00\x45\x33\xF6\x66\x44\x89\x34\x33 x????xxxxxxxx` |
 | C Raw Bytes Signature + Bitmask | `0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xF6, 0x66, 0x44, 0x89, 0x34, 0x33  0b1111111100001` |
 
-___
-
 ### Finding XREFs
 
-Generating code Signatures by data or code xrefs and finding the shortest ones is also supported:
-![](./assets/xref_search.png)
-
-___
+Place the cursor on the target address and choose **From xrefs** on the
+**Create** tab. SigMaker lists the shortest signatures for references to that
+address. Select a row to copy its signature with the copy button, or double-click
+the row to jump to the reference.
 
 ### Signature searching
 
-Searching for Signatures works for supported formats:
+Press **Ctrl-Alt-F** to focus the **Search** tab. If the floating window is
+closed, this shortcut opens a compact search dialog. Paste a signature in any
+of the four formats above and press **Enter**. Enable **Current segment only**
+to restrict matches to the segment containing the cursor.
 
-![](./assets/sig_search.png)
+SigMaker searches after a short pause when the pattern has at least four
+fully specified bytes and the database segments total at most 512 MiB.
+Press **Enter** to search immediately in any database. Editing the pattern
+or changing the scope clears stale matches.
+Double-click a match or select it and press **Enter** to jump to its address.
 
-It also supports nibble wildcard searches such as `48 4? ?F 90`:
-
-![](./assets/nibble_wildcard_search.png)
+You can use nibble wildcards such as `48 4? ?F 90`.
 
 Nibble wildcard search works with or without the optional SIMD speedups. Without
 the speedup wheel, SigMaker finds the longest exact-byte run with the standard
@@ -222,29 +228,12 @@ library's C-speed byte search and verifies the remaining nibble masks in Python.
 The pattern must therefore contain at least one exact byte, and patterns whose
 best exact run is very common can be substantially slower without SIMD.
 
-Just enter any string containing your Signature, it will automatically try to figure out what kind of Signature format is being used:
-
-![](./assets/smart_format_sig_search.png)
-
-Currently, all output formats you can generate are supported.
-
-Match(es) of your signature will be printed to console alongside the containing function name:
-
-![](./assets/matches_console.png)
-
-If the matched address is not a function name or has no function name, it falls back to just printing the address:
-
-![](./assets/matches_console_no_func.png)
-
 ### Signature Configuration
 
-`sigmaker` also supports configurable wildcardable operands for unique signature creation:
-
-![](./assets/operand_selection.png)
-
-There are also various options that be configured via the `Other options` button:
-
-![](./assets/optional_configuration.png)
+Choose **Settings…** in the floating window to set your preferred clipboard
+format, operand wildcard rules, default segment scope, signature length limits
+and prompts. Use **Operand types…** to choose which operand types SigMaker can
+wildcard. SigMaker saves these preferences across sessions.
 
 ## Performance
 

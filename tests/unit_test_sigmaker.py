@@ -39,7 +39,12 @@ _ida_allins = types.ModuleType("ida_allins")
 _ida_allins.ARM_movl = 80
 with patch.dict(
     "sys.modules",
-    {"idaapi": MagicMock(), "idc": MagicMock(), "ida_allins": _ida_allins},
+    {
+        "idaapi": MagicMock(Form=object, plugin_t=object, UI_Hooks=object),
+        "idc": MagicMock(),
+        "ida_allins": _ida_allins,
+        "ida_registry": MagicMock(),
+    },
 ):
     import sigmaker
 
@@ -9274,6 +9279,428 @@ class TestPseudocodeSelection(unittest.TestCase):
         self.assertTrue(
             sigmaker._PseudocodeView.function_popup_predicate(MagicMock(), None, None)
         )
+
+
+class TestSigMakerSettings(CoveredUnitTest):
+    """Settings model: defaults, JSON round-trip, tolerance to bad input."""
+
+    def test_defaults_match_v1_13_launcher_defaults(self):
+        s = sigmaker.SigMakerSettings()
+        self.assertTrue(s.wildcard_operands)
+        self.assertTrue(s.wildcard_optimized)
+        self.assertFalse(s.continue_outside_of_function)
+        self.assertFalse(s.scope_to_segment)
+        self.assertFalse(s.enable_continue_prompt)
+        self.assertFalse(s.output_partial_on_cancel)
+        self.assertIs(s.preferred_format, sigmaker.SignatureType.IDA)
+        self.assertEqual(s.print_top_x, 5)
+        self.assertEqual(s.max_single_signature_length, 100)
+        self.assertEqual(s.max_xref_signature_length, 250)
+        self.assertEqual(s.prompt_interval, -1)
+        self.assertEqual(s.wildcard_policy_mask, sigmaker._SETTINGS_UNSET_MASK)
+
+    def test_json_round_trip_preserves_every_field(self):
+        s = sigmaker.SigMakerSettings(
+            wildcard_operands=False,
+            wildcard_optimized=False,
+            continue_outside_of_function=True,
+            scope_to_segment=True,
+            enable_continue_prompt=True,
+            output_partial_on_cancel=True,
+            preferred_format=sigmaker.SignatureType.BitMask,
+            print_top_x=7,
+            max_single_signature_length=64,
+            max_xref_signature_length=99,
+            prompt_interval=30,
+            wildcard_policy_mask=0b1010,
+        )
+        restored = sigmaker.SigMakerSettings.from_json(s.to_json())
+        self.assertEqual(restored, s)
+
+    def test_from_json_ignores_unknown_keys(self):
+        s = sigmaker.SigMakerSettings(print_top_x=9)
+        payload = json.loads(s.to_json())
+        payload["some_future_field"] = "whatever"
+        restored = sigmaker.SigMakerSettings.from_json(json.dumps(payload))
+        self.assertEqual(restored.print_top_x, 9)
+
+    def test_from_json_missing_keys_take_defaults(self):
+        restored = sigmaker.SigMakerSettings.from_json('{"print_top_x": 3}')
+        self.assertEqual(restored.print_top_x, 3)
+        self.assertTrue(restored.wildcard_operands)
+        self.assertIs(restored.preferred_format, sigmaker.SignatureType.IDA)
+
+    def test_from_json_garbage_falls_back_to_defaults(self):
+        for garbage in ("", "not json", "[]", "null", '"str"', None):
+            restored = sigmaker.SigMakerSettings.from_json(garbage)
+            self.assertEqual(restored, sigmaker.SigMakerSettings())
+
+    def test_from_json_unknown_format_value_falls_back_to_default(self):
+        restored = sigmaker.SigMakerSettings.from_json(
+            '{"preferred_format": "definitely-not-a-format"}'
+        )
+        self.assertIs(restored.preferred_format, sigmaker.SignatureType.IDA)
+
+
+class TestSettingsConfigBridge(CoveredUnitTest):
+    """to_config must build exactly what run() built from default form state."""
+
+    def test_default_settings_produce_v1_13_default_config(self):
+        cfg = sigmaker.SigMakerSettings().to_config()
+        expected = sigmaker.SigMakerConfig(
+            output_format=sigmaker.SignatureType.IDA,
+            wildcard_operands=True,
+            continue_outside_of_function=False,
+            wildcard_optimized=True,
+            enable_continue_prompt=False,
+            output_partial_on_cancel=False,
+            scope_to_segment=False,
+        )
+        self.assertEqual(cfg, expected)
+        self.assertTrue(cfg.ask_longer_signature)
+
+    def test_every_field_propagates(self):
+        s = sigmaker.SigMakerSettings(
+            wildcard_operands=False,
+            wildcard_optimized=False,
+            continue_outside_of_function=True,
+            scope_to_segment=True,
+            enable_continue_prompt=True,
+            output_partial_on_cancel=True,
+            preferred_format=sigmaker.SignatureType.Mask,
+            print_top_x=2,
+            max_single_signature_length=42,
+            max_xref_signature_length=43,
+            prompt_interval=15,
+        )
+        cfg = s.to_config()
+        self.assertIs(cfg.output_format, sigmaker.SignatureType.Mask)
+        self.assertFalse(cfg.wildcard_operands)
+        self.assertFalse(cfg.wildcard_optimized)
+        self.assertTrue(cfg.continue_outside_of_function)
+        self.assertTrue(cfg.scope_to_segment)
+        self.assertTrue(cfg.enable_continue_prompt)
+        self.assertTrue(cfg.output_partial_on_cancel)
+        self.assertEqual(cfg.print_top_x, 2)
+        self.assertEqual(cfg.max_single_signature_length, 42)
+        self.assertEqual(cfg.max_xref_signature_length, 43)
+        self.assertEqual(cfg.prompt_interval, 15)
+
+    def test_output_format_override_wins(self):
+        s = sigmaker.SigMakerSettings(preferred_format=sigmaker.SignatureType.Mask)
+        cfg = s.to_config(output_format=sigmaker.SignatureType.x64Dbg)
+        self.assertIs(cfg.output_format, sigmaker.SignatureType.x64Dbg)
+
+
+class TestRecentSignatures(CoveredUnitTest):
+    def test_newest_first_and_bounded(self):
+        recent = sigmaker.RecentSignatures(limit=3)
+        for i in range(5):
+            recent.add(0x1000 + i, f"sig{i}")
+        self.assertEqual(
+            recent.entries(),
+            [(0x1004, "sig4"), (0x1003, "sig3"), (0x1002, "sig2")],
+        )
+
+    def test_readding_address_moves_to_front_with_new_text(self):
+        recent = sigmaker.RecentSignatures(limit=3)
+        recent.add(0x1, "a")
+        recent.add(0x2, "b")
+        recent.add(0x1, "a2")
+        self.assertEqual(recent.entries(), [(0x1, "a2"), (0x2, "b")])
+
+    def test_entries_returns_copy(self):
+        recent = sigmaker.RecentSignatures()
+        recent.add(0x1, "a")
+        recent.entries().append((0x2, "b"))
+        self.assertEqual(len(recent.entries()), 1)
+
+
+class _FakeRegistry:
+    def __init__(self):
+        self.values = {}
+        self.raise_on_read = False
+        self.raise_on_write = False
+
+    def reg_read_string(self, name):
+        if self.raise_on_read:
+            raise RuntimeError("registry unavailable")
+        return self.values.get(name)
+
+    def reg_write_string(self, name, value):
+        if self.raise_on_write:
+            raise RuntimeError("registry unavailable")
+        self.values[name] = value
+
+
+class TestPluginWindow(CoveredUnitTest):
+    def test_scope_changes_update_both_open_search_controls(self):
+        plugin = sigmaker.SigMakerPlugin()
+        plugin._settings_store = sigmaker.InMemorySettingsStore()
+
+        def edit(store):
+            store.save(dataclasses.replace(store.load(), scope_to_segment=True))
+            return True
+
+        with patch.object(sigmaker.SettingsForm, "edit", side_effect=edit), patch.object(
+            sigmaker.SigMakerDialog, "shown"
+        ) as main, patch.object(sigmaker.SigMakerSearchDialog, "shown") as search:
+            plugin._action_settings()
+            plugin._action_settings()
+            for surface in (main.return_value, search.return_value):
+                surface._content._segment_only.setChecked.assert_called_once_with(True)
+
+    def test_direct_search_reuses_main_window(self):
+        with patch.object(sigmaker.SigMakerDialog, "shown"), patch.object(
+            sigmaker.SigMakerDialog, "show"
+        ) as main, patch.object(sigmaker.SigMakerSearchDialog, "show") as search:
+            sigmaker.SigMakerPlugin()._action_search()
+            main.return_value.focus_search.assert_called_once_with()
+            search.assert_not_called()
+
+    def test_term_stops_searches_and_closes_both_dialogs(self):
+        plugin = sigmaker.SigMakerPlugin()
+        plugin._hooks = ()
+        with patch.object(plugin, "_deregister_actions"), patch.object(
+            sigmaker.SigMakerDialog, "shown"
+        ) as main, patch.object(sigmaker.SigMakerSearchDialog, "shown") as search:
+            plugin.term()
+            for surface in (main.return_value, search.return_value):
+                surface._content._search_timer.stop.assert_called_once_with()
+                surface._dialog.close.assert_called_once_with()
+
+    def test_recent_without_window_ignores_partial_and_addressless_results(self):
+        plugin = sigmaker.SigMakerPlugin()
+        plugin._recent = sigmaker.RecentSignatures()
+        settings = sigmaker.SigMakerSettings()
+        result = sigmaker.GeneratedSignature(
+            sigmaker.Signature([sigmaker.SignatureByte(0xAB, False)]),
+            sigmaker.Match(0x1234),
+        )
+        with patch.object(sigmaker.SigMakerDialog, "shown", return_value=None):
+            plugin._publish_to_panel(result, settings)
+            plugin._publish_to_panel(dataclasses.replace(result, address=None), settings)
+            partial = dataclasses.replace(
+                result, address=sigmaker.Match(0x2345),
+                status=sigmaker.GenerationStatus.PARTIAL_ON_CANCEL,
+            )
+            plugin._publish_to_panel(partial, settings)
+        self.assertEqual(plugin._recent.entries(), [(0x1234, "AB")])
+
+    def test_disassembly_menu_order_and_cross_build_gate(self):
+        plugin = sigmaker.SigMakerPlugin()
+        with patch.object(sigmaker._Speedups, "show_remediation"), patch.object(
+            sigmaker, "RegistrySettingsStore", sigmaker.InMemorySettingsStore
+        ), patch.object(plugin, "_register_actions"), patch.object(
+            plugin, "_maybe_show_migration_notice"
+        ), patch.object(plugin, "_init_hooks", side_effect=lambda *hooks: hooks):
+            plugin.init()
+        names = (
+            "create_cursor", "create_function", "create_xrefs", "copy_selection",
+            None, "search", None, "settings", "show", None,
+            "start_profiling", "stop_profiling",
+        )
+        expected = [f"pysigmaker:{name}" if name else None for name in names]
+        for supported in (False, True):
+            with patch.object(
+                sigmaker.CrossBuildSignatureMaker, "supported", return_value=supported
+            ), patch.object(
+                sigmaker.idaapi, "get_widget_type", return_value=sigmaker.idaapi.BWN_DISASM
+            ), patch.object(sigmaker.idaapi, "attach_action_to_popup") as attach:
+                for hook in plugin._hooks[:2]:
+                    hook.finish_populating_widget_popup("widget", "popup")
+                self.assertEqual(
+                    [call.args[2] for call in attach.call_args_list],
+                    expected + (["pysigmaker:cross_build_sig"] if supported else []),
+                )
+
+
+class TestOperandSettings(CoveredUnitTest):
+    def test_operand_settings_restore_both_aarch64_fields(self):
+        for offsets, registers in itertools.product((False, True), repeat=2):
+            policy = sigmaker.WildcardPolicy(frozenset({1, 3}), offsets, registers)
+            settings = sigmaker.SigMakerSettings().with_policy(policy)
+            restored = sigmaker.SigMakerSettings.from_json(settings.to_json())
+            self.assertEqual(restored.operand_policy(), policy)
+            self.assertEqual(restored.to_config().wildcard_struct_offsets, offsets)
+            self.assertEqual(restored.to_config().wildcard_register_fields, registers)
+
+    def test_parent_accepts_or_discards_child_edits(self):
+        original = sigmaker.WildcardPolicy(frozenset({1}))
+        edited = sigmaker.WildcardPolicy(frozenset({3}), True, True)
+
+        class Parent(sigmaker.SettingsForm):
+            def __init__(self, store):
+                self._pending_settings = store.load()
+                for name in (
+                    "cQualityGroup", "cScopeGroup", "cPromptGroup", "rPreferredFormat",
+                    "nPrintTopX", "nMaxSingle", "nMaxXref", "nPromptInterval",
+                ):
+                    setattr(self, name, MagicMock())
+
+            def Compile(self):
+                pass
+
+            def Free(self):
+                pass
+
+            def Execute(self):
+                self._on_operand_types()
+                return accepted
+
+        def accept_child():
+            sigmaker.WildcardPolicy.set_current(edited)
+            return 1
+
+        for accepted in (0, 1):
+            store = sigmaker.InMemorySettingsStore()
+            before = store.load()
+            with sigmaker.WildcardPolicy.use(original), patch.object(
+                sigmaker, "ConfigureOperandWildcardBitmaskForm"
+            ) as child:
+                child.return_value.Execute.side_effect = accept_child
+                self.assertEqual(Parent.edit(store), bool(accepted))
+                self.assertEqual(
+                    store.load(), before.with_policy(edited) if accepted else before
+                )
+                self.assertEqual(
+                    sigmaker.WildcardPolicy.current(), edited if accepted else original
+                )
+
+    def test_cancel_discards_operand_edits(self):
+        original = sigmaker.WildcardPolicy(frozenset({1}))
+        edited = sigmaker.WildcardPolicy(frozenset({3}), True, True)
+        form = MagicMock()
+
+        def cancel():
+            sigmaker.WildcardPolicy.set_current(edited)
+            return 0
+
+        form.Execute.side_effect = cancel
+        with sigmaker.WildcardPolicy.use(original):
+            self.assertEqual(
+                sigmaker._edit_operand_policy(lambda: form, original), original
+            )
+            self.assertIs(sigmaker.WildcardPolicy.current(), original)
+        form.Free.assert_called_once_with()
+
+
+class TestSettingsStores(CoveredUnitTest):
+    def test_in_memory_store_round_trip_returns_copies(self):
+        store = sigmaker.InMemorySettingsStore()
+        s = sigmaker.SigMakerSettings(print_top_x=8)
+        store.save(s)
+        loaded = store.load()
+        self.assertEqual(loaded, s)
+        self.assertIsNot(loaded, s)
+
+    def test_registry_store_round_trip(self):
+        fake = _FakeRegistry()
+        with patch.object(sigmaker, "ida_registry", fake):
+            store = sigmaker.RegistrySettingsStore()
+            s = sigmaker.SigMakerSettings(scope_to_segment=True, print_top_x=2)
+            store.save(s)
+            self.assertIn("SigMakerSettings.v1", fake.values)
+            self.assertEqual(store.load(), s)
+
+    def test_registry_store_missing_value_gives_defaults(self):
+        with patch.object(sigmaker, "ida_registry", _FakeRegistry()):
+            self.assertEqual(
+                sigmaker.RegistrySettingsStore().load(),
+                sigmaker.SigMakerSettings(),
+            )
+
+    def test_registry_store_corrupt_json_gives_defaults(self):
+        fake = _FakeRegistry()
+        fake.values["SigMakerSettings.v1"] = "{corrupt"
+        with patch.object(sigmaker, "ida_registry", fake):
+            self.assertEqual(
+                sigmaker.RegistrySettingsStore().load(),
+                sigmaker.SigMakerSettings(),
+            )
+
+    def test_registry_store_read_error_gives_defaults(self):
+        fake = _FakeRegistry()
+        fake.raise_on_read = True
+        with patch.object(sigmaker, "ida_registry", fake):
+            self.assertEqual(
+                sigmaker.RegistrySettingsStore().load(),
+                sigmaker.SigMakerSettings(),
+            )
+
+    def test_registry_store_write_error_does_not_raise(self):
+        fake = _FakeRegistry()
+        fake.raise_on_write = True
+        with patch.object(sigmaker, "ida_registry", fake):
+            sigmaker.RegistrySettingsStore().save(sigmaker.SigMakerSettings())
+
+
+class TestSettingsSummary(CoveredUnitTest):
+    def test_default_summary(self):
+        self.assertEqual(
+            sigmaker.settings_summary(sigmaker.SigMakerSettings()),
+            "wildcards on, combined-instr wildcards",
+        )
+
+    def test_full_summary(self):
+        s = sigmaker.SigMakerSettings(
+            wildcard_operands=False,
+            wildcard_optimized=False,
+            continue_outside_of_function=True,
+            scope_to_segment=True,
+            wildcard_policy_mask=0b10,
+        )
+        self.assertEqual(
+            sigmaker.settings_summary(s),
+            "wildcards off, continues past function, segment scope,"
+            " custom operand types",
+        )
+
+
+class TestRenderAllFormats(CoveredUnitTest):
+    def _sig(self):
+        return sigmaker.Signature(
+            [
+                sigmaker.SignatureByte(0xE8, False),
+                sigmaker.SignatureByte(0x00, True),
+                sigmaker.SignatureByte(0x45, False),
+            ]
+        )
+
+    def test_rows_follow_definition_order(self):
+        rows = sigmaker.render_all_formats(self._sig())
+        self.assertEqual(
+            [label for label, _ in rows],
+            ["IDA", "x64Dbg", "C + mask", "C + bitmask"],
+        )
+
+    def test_rows_match_format_spec_output(self):
+        sig = self._sig()
+        rows = dict(sigmaker.render_all_formats(sig))
+        self.assertEqual(rows["IDA"], format(sig, "ida"))
+        self.assertEqual(rows["x64Dbg"], format(sig, "x64dbg"))
+        self.assertEqual(rows["C + mask"], format(sig, "mask"))
+        self.assertEqual(rows["C + bitmask"], format(sig, "bitmask"))
+        self.assertEqual(rows["IDA"], "E8 ? 45")
+
+
+
+class TestFormatLabelCoverage(unittest.TestCase):
+    """render_all_formats walks SignatureType, so a member without a label
+    would raise KeyError for every signature the panel renders."""
+
+    def test_every_signature_type_has_a_label(self):
+        missing = [f.name for f in sigmaker.SignatureType
+                   if f not in sigmaker._FORMAT_LABELS]
+        self.assertEqual(missing, [])
+class TestDefinedByteCount(CoveredUnitTest):
+    def test_counts_only_fully_defined_bytes(self):
+        self.assertEqual(sigmaker.defined_byte_count("E8 ? ? 45 33"), 3)
+        self.assertEqual(sigmaker.defined_byte_count("E8 ?? 4?"), 1)
+        self.assertEqual(sigmaker.defined_byte_count(""), 0)
+
+    def test_invalid_input_counts_zero(self):
+        self.assertEqual(sigmaker.defined_byte_count("not a signature !!!"), 0)
 
 
 class TestQuickConfig(unittest.TestCase):

@@ -30,6 +30,7 @@ import types
 import typing
 
 import ida_allins
+import ida_registry
 import idaapi
 import idc
 
@@ -1111,12 +1112,11 @@ class SignatureType(enum.Enum):
 
 
 class Action(enum.IntEnum):
-    """User-selectable action in SignatureMakerForm.
+    """SigMaker verbs, kept as a stable enum for library consumers.
 
-    Values are bound to the rAction radio-group order:
-    ("rCreateUniqueSig", "rFindXRefSig", "rCopyCode", "rSearchSignature",
-     "rFindFunctionSig").
-    Changing values requires updating the radio group too.
+    Historically bound to the launcher dialog's radio-group order; the
+    dialog is gone (each verb is a registered IDA action now) but the
+    values stay frozen for compatibility.
     """
 
     CREATE_UNIQUE = 0
@@ -1124,6 +1124,220 @@ class Action(enum.IntEnum):
     COPY_RANGE = 2
     SEARCH = 3
     FIND_FUNCTION_SIG = 4
+
+
+_SETTINGS_UNSET_MASK = -1
+
+
+@dataclasses.dataclass
+class SigMakerSettings:
+    """Durable user preferences backing the zero-dialog actions.
+
+    Field defaults must stay identical to the v1.13.0 launcher-dialog
+    defaults; TestSettingsConfigBridge locks that parity.
+    ``wildcard_policy_mask`` uses ``_SETTINGS_UNSET_MASK`` as a sentinel for
+    "never customized": the architecture-default WildcardPolicy stays in
+    effect, so a mask captured on x86 is never misapplied to an ARM database.
+    """
+
+    wildcard_operands: bool = True
+    wildcard_optimized: bool = True
+    continue_outside_of_function: bool = False
+    scope_to_segment: bool = False
+    enable_continue_prompt: bool = False
+    output_partial_on_cancel: bool = False
+    preferred_format: SignatureType = SignatureType.IDA
+    print_top_x: int = 5
+    max_single_signature_length: int = 100
+    max_xref_signature_length: int = 250
+    prompt_interval: int = -1
+    wildcard_policy_mask: int = _SETTINGS_UNSET_MASK
+    wildcard_struct_offsets: bool = False
+    wildcard_register_fields: bool = False
+
+    def with_policy(self, policy: "WildcardPolicy") -> "SigMakerSettings":
+        return dataclasses.replace(
+            self,
+            wildcard_policy_mask=policy.to_mask(),
+            wildcard_struct_offsets=policy.aarch64_struct_offsets,
+            wildcard_register_fields=policy.aarch64_register_fields,
+        )
+
+    def operand_policy(self) -> "WildcardPolicy":
+        if self.wildcard_policy_mask == _SETTINGS_UNSET_MASK:
+            return WildcardPolicy.current()
+        return dataclasses.replace(
+            WildcardPolicy.from_mask(self.wildcard_policy_mask),
+            aarch64_struct_offsets=self.wildcard_struct_offsets,
+            aarch64_register_fields=self.wildcard_register_fields,
+        )
+
+    def to_json(self) -> str:
+        payload = dataclasses.asdict(self)
+        payload["preferred_format"] = self.preferred_format.value
+        return json.dumps(payload)
+
+    @classmethod
+    def from_json(cls, text) -> "SigMakerSettings":
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            return cls()
+        if not isinstance(payload, dict):
+            return cls()
+        kwargs = {}
+        for field in dataclasses.fields(cls):
+            if field.name not in payload:
+                continue
+            value = payload[field.name]
+            if field.name == "preferred_format":
+                try:
+                    value = SignatureType(value)
+                except ValueError:
+                    continue
+            kwargs[field.name] = value
+        try:
+            return cls(**kwargs)
+        except TypeError:
+            return cls()
+
+    def to_config(
+        self,
+        output_format: typing.Optional[SignatureType] = None,
+    ) -> SigMakerConfig:
+        """Per-invocation config, exactly as the old launcher dialog built it.
+
+        Also routes the limit fields that the old ConfigureOptionsForm wrote
+        to class attributes (which never reached instances) through the
+        instance, fixing that defect.
+        """
+        return SigMakerConfig(
+            output_format=output_format or self.preferred_format,
+            wildcard_struct_offsets=self.wildcard_struct_offsets,
+            wildcard_register_fields=self.wildcard_register_fields,
+            wildcard_operands=self.wildcard_operands,
+            continue_outside_of_function=self.continue_outside_of_function,
+            wildcard_optimized=self.wildcard_optimized,
+            enable_continue_prompt=self.enable_continue_prompt,
+            output_partial_on_cancel=self.output_partial_on_cancel,
+            scope_to_segment=self.scope_to_segment,
+            print_top_x=self.print_top_x,
+            max_single_signature_length=self.max_single_signature_length,
+            max_xref_signature_length=self.max_xref_signature_length,
+            prompt_interval=self.prompt_interval,
+        )
+
+
+@dataclasses.dataclass
+class RecentSignatures:
+    """Session-scoped list of recently generated signatures, newest first."""
+
+    limit: int = 10
+    _entries: typing.List[typing.Tuple[int, str]] = dataclasses.field(
+        default_factory=list
+    )
+
+    def add(self, address: int, text: str) -> None:
+        self._entries = [e for e in self._entries if e[0] != address]
+        self._entries.insert(0, (address, text))
+        del self._entries[self.limit :]
+
+    def entries(self) -> typing.List[typing.Tuple[int, str]]:
+        return list(self._entries)
+
+
+class SettingsStore(typing.Protocol):
+    """Persistence seam for SigMakerSettings."""
+
+    def load(self) -> SigMakerSettings: ...
+
+    def save(self, settings: SigMakerSettings) -> None: ...
+
+
+@dataclasses.dataclass
+class InMemorySettingsStore:
+    """Non-persistent store for tests and headless use."""
+
+    settings: SigMakerSettings = dataclasses.field(default_factory=SigMakerSettings)
+
+    def load(self) -> SigMakerSettings:
+        return dataclasses.replace(self.settings)
+
+    def save(self, settings: SigMakerSettings) -> None:
+        self.settings = dataclasses.replace(settings)
+
+
+_SETTINGS_REGISTRY_VALUE = "SigMakerSettings.v1"
+_MIGRATION_NOTICE_VALUE = "SigMakerSettings.v1.notice_shown"
+
+
+@dataclasses.dataclass
+class RegistrySettingsStore:
+    """Persist settings as one JSON blob in the IDA registry."""
+
+    value_name: str = _SETTINGS_REGISTRY_VALUE
+
+    def load(self) -> SigMakerSettings:
+        try:
+            raw = ida_registry.reg_read_string(self.value_name)
+        except Exception:
+            return SigMakerSettings()
+        if not raw or not isinstance(raw, str):
+            return SigMakerSettings()
+        return SigMakerSettings.from_json(raw)
+
+    def save(self, settings: SigMakerSettings) -> None:
+        try:
+            ida_registry.reg_write_string(self.value_name, settings.to_json())
+        except Exception:
+            LOGGER.warning("Could not persist SigMaker settings", exc_info=True)
+
+
+def settings_summary(settings: SigMakerSettings) -> str:
+    """Short provenance line for results, e.g. 'wildcards on, segment scope'."""
+    parts = [
+        "wildcards on" if settings.wildcard_operands else "wildcards off"
+    ]
+    if settings.wildcard_optimized:
+        parts.append("combined-instr wildcards")
+    if settings.continue_outside_of_function:
+        parts.append("continues past function")
+    if settings.scope_to_segment:
+        parts.append("segment scope")
+    if settings.wildcard_policy_mask != _SETTINGS_UNSET_MASK:
+        parts.append("custom operand types")
+    return ", ".join(parts)
+
+
+_FORMAT_LABELS: typing.Dict[SignatureType, str] = {
+    SignatureType.IDA: "IDA",
+    SignatureType.x64Dbg: "x64Dbg",
+    SignatureType.Mask: "C + mask",
+    SignatureType.BitMask: "C + bitmask",
+}
+
+
+def render_all_formats(
+    signature: "Signature",
+) -> typing.List[typing.Tuple[str, str]]:
+    """Render a signature in every supported output format."""
+    return [
+        (_FORMAT_LABELS[fmt], format(signature, fmt.value))
+        for fmt in SignatureType
+    ]
+
+
+def defined_byte_count(signature_text: str) -> int:
+    """Number of fully defined (non-wildcard) bytes in a signature string.
+
+    Nibble wildcards like ``4?`` count as wildcards. Unparseable input
+    counts zero, so callers can use this as an is-it-worth-searching gate.
+    """
+    try:
+        _, pattern = SigText.normalize(signature_text)
+    except Exception:
+        return 0
+    return sum(1 for _value, is_wildcard in pattern if not is_wildcard)
 
 
 class GenerationStatus(enum.Enum):
@@ -5718,6 +5932,455 @@ class Clipboard:
         return self.set_text(text)
 
 
+_SEARCH_DEBOUNCE_MS = 200
+_SEARCH_MIN_DEFINED_BYTES = 4
+_AUTO_SEARCH_MAX_DB_BYTES = 512 * 1024 * 1024
+
+
+def _database_span_bytes() -> int:
+    """Sum of segment sizes, used to gate auto-search on huge databases."""
+    total = 0
+    try:
+        seg = idaapi.get_first_seg()
+        while seg is not None:
+            total += int(seg.end_ea) - int(seg.start_ea)
+            seg = idaapi.get_next_seg(seg.start_ea)
+    except Exception:
+        return 0
+    return total
+
+
+def _load_qt():
+    """Return (QtWidgets, QtGui, QtCore) for this IDA's Qt binding, or None."""
+    try:
+        if ida_version() < (9, 2):
+            from PyQt5 import QtCore, QtGui, QtWidgets  # type: ignore
+        else:
+            from PySide6 import QtCore, QtGui, QtWidgets  # type: ignore
+        return QtWidgets, QtGui, QtCore
+    except ImportError:
+        return None
+
+
+class SigMakerContent:
+    """Shared Create and Search pages for the floating dialogs."""
+
+    def __init__(self, plugin: "SigMakerPlugin", search_only: bool = False) -> None:
+        self._plugin = plugin
+        self._search_only = search_only
+        self._tabs = self._result_tree = self._recent_tree = None
+        self._search_edit = self._search_tree = None
+        self._copy_button = None
+
+    def build(self, container) -> None:
+        self._qt = _load_qt()
+        if self._qt is None:
+            return
+        W, G, C = self._qt
+        self._user_role = int(C.Qt.ItemDataRole.UserRole)
+        self._mono = G.QFontDatabase.systemFont(G.QFontDatabase.SystemFont.FixedFont)
+        if not G.QFontInfo(self._mono).fixedPitch():
+            self._mono = G.QFont("monospace")
+            self._mono.setStyleHint(G.QFont.StyleHint.Monospace)
+        outer = W.QVBoxLayout(container)
+        outer.setContentsMargins(10, 10, 10, 10)
+        search = container
+        if not self._search_only:
+            self._tabs = W.QTabWidget()
+            outer.addWidget(self._tabs)
+            create = W.QWidget()
+            search = W.QWidget()
+            self._tabs.addTab(create, "Create")
+            self._tabs.addTab(search, "Search")
+            settings = W.QToolButton()
+            settings.setText("Settings…")
+            simd = "SIMD" if SIMD_SPEEDUP_AVAILABLE else "no SIMD"
+            settings.setToolTip(f"SigMaker v{PLUGIN_VERSION} · {simd}")
+            settings.clicked.connect(lambda: self._plugin._action_settings())
+            self._tabs.setCornerWidget(settings)
+            self._build_create(W.QVBoxLayout(create))
+            self._tabs.currentChanged.connect(self._page_changed)
+        self._build_search(outer if self._search_only else W.QVBoxLayout(search), container)
+
+    def _label(self, text):
+        W, _, C = self._qt
+        label = W.QLabel(text)
+        label.setTextFormat(C.Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
+        return label
+
+    def _tree(self, left, right):
+        W, _, C = self._qt
+
+        class ResultTree(W.QTreeWidget):
+            def keyPressEvent(self, event):
+                # macOS does not consistently emit itemActivated on Return.
+                if event.key() in (C.Qt.Key.Key_Return, C.Qt.Key.Key_Enter):
+                    if self.selectedItems():
+                        self.itemActivated.emit(self.selectedItems()[0], 0)
+                    event.accept()
+                    return
+                super().keyPressEvent(event)
+
+        class PaddedRows(W.QStyledItemDelegate):
+            def sizeHint(self, option, index):
+                return super().sizeHint(option, index) + C.QSize(10, 6)
+
+        tree = ResultTree()
+        tree.setItemDelegate(PaddedRows(tree))
+        tree.setHeaderLabels([left, right])
+        tree.setRootIsDecorated(False)
+        tree.setAlternatingRowColors(True)
+        tree.setUniformRowHeights(True)
+        tree.header().setSectionResizeMode(0, W.QHeaderView.ResizeMode.ResizeToContents)
+        tree.itemActivated.connect(self._on_row_activated)
+        return tree
+
+    def _button(self, text, handler):
+        button = self._qt[0].QPushButton(text)
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda _=False: handler())
+        return button
+
+    def _build_create(self, layout):
+        W, G, _ = self._qt
+        actions = W.QHBoxLayout()
+        for label, handler in (
+            ("At cursor", self._plugin._action_create_cursor),
+            ("In function", self._plugin._action_create_function),
+            ("From xrefs", self._plugin._action_create_xrefs),
+            ("Copy selection", self._plugin._action_copy_selection),
+        ):
+            actions.addWidget(self._button(label, handler), 1)
+        layout.addLayout(actions)
+        self._status_label = self._label("Choose a source above to create a signature.")
+        layout.addWidget(self._status_label)
+        self._result_tree = self._tree("Format", "Signature")
+        self._recent_tree = self._tree("Address", "Recent signatures")
+        layout.addWidget(self._result_tree, 5)
+        layout.addWidget(self._recent_tree, 4)
+        footer = W.QHBoxLayout()
+        self._feedback = self._label("Select a row to copy its full signature.")
+        footer.addWidget(self._feedback, 1)
+        self._copy_button = self._button("Copy selected", self._copy_selected)
+        self._copy_button.setEnabled(False)
+        footer.addWidget(self._copy_button)
+        layout.addLayout(footer)
+        for tree in (self._result_tree, self._recent_tree):
+            tree.itemSelectionChanged.connect(
+                lambda tree=tree: self._selection_changed(tree)
+            )
+            shortcut = getattr(G, "QShortcut", None) or W.QShortcut
+            copy = shortcut(G.QKeySequence.StandardKey.Copy, tree)
+            copy.setContext(self._qt[2].Qt.ShortcutContext.WidgetShortcut)
+            copy.activated.connect(self._copy_selected)
+        self._refresh_recent()
+
+    def _build_search(self, layout, container):
+        W, _, C = self._qt
+        self._search_edit = W.QLineEdit()
+        self._search_edit.setPlaceholderText("Paste a signature in any supported format")
+        self._search_edit.setFont(self._mono)
+        self._search_edit.setClearButtonEnabled(True)
+        row = W.QHBoxLayout()
+        row.addWidget(self._search_edit, 1)
+        row.addWidget(self._button("Search", lambda: self.run_search(force=True)))
+        layout.addLayout(row)
+        self._segment_only = W.QCheckBox("Current segment only")
+        self._segment_only.setChecked(self._plugin._settings_store.load().scope_to_segment)
+        layout.addWidget(self._segment_only)
+        self._count_label = self._label("Enter a signature to find matches.")
+        layout.addWidget(self._count_label)
+        self._search_tree = self._tree("Address", "Function")
+        layout.addWidget(self._search_tree, 1)
+        layout.addWidget(self._label("Double-click a match or press Enter to jump."))
+        self._auto_search_ok = _database_span_bytes() <= _AUTO_SEARCH_MAX_DB_BYTES
+        self._search_timer = C.QTimer(container)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(_SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self.run_search)
+        self._search_edit.textChanged.connect(self._schedule_search)
+        self._segment_only.toggled.connect(self._schedule_search)
+        self._search_edit.returnPressed.connect(lambda: self.run_search(force=True))
+
+    def _page_changed(self, index):
+        if index == 1:
+            self._search_edit.setFocus()
+        else:
+            self._search_timer.stop()
+
+    def focus_search(self) -> None:
+        if self._tabs is not None:
+            self._tabs.setCurrentIndex(1)
+        if self._search_edit is not None:
+            self._search_edit.setFocus()
+            self._search_edit.selectAll()
+
+    def _schedule_search(self, *_args):
+        self._search_timer.stop()
+        self._search_tree.clear()
+        text = self._search_edit.text().strip()
+        self._count_label.setText("Press Enter to search." if text else "Enter a signature to find matches.")
+        if text:
+            self._search_timer.start()
+
+    def run_search(self, force: bool = False) -> None:
+        self._search_timer.stop()
+        self._search_tree.clear()
+        text = self._search_edit.text().strip()
+        if not text:
+            self._count_label.setText("Enter a signature to find matches.")
+            return
+        if not force:
+            if not self._auto_search_ok:
+                self._count_label.setText("Press Enter to search this large database.")
+                return
+            if defined_byte_count(text) < _SEARCH_MIN_DEFINED_BYTES:
+                self._count_label.setText("Press Enter to search.")
+                return
+        try:
+            scope_ea = idaapi.get_screen_ea() if self._segment_only.isChecked() else None
+            results = SignatureSearcher.from_signature(text).search(scope_ea=scope_ea)
+        except Exception as exc:
+            self._count_label.setText(f"Search error: {exc}")
+            return
+        if results.error:
+            self._count_label.setText(results.error)
+            return
+        count = results.match_count
+        message = "1 match" if count == 1 else f"{count} matches"
+        if count > 200:
+            message += " · showing the first 200"
+        self._count_label.setText(message)
+        for match in results.matches[:200]:
+            ea = int(match)
+            name = _func_name_suffix(ea).strip()
+            self._add_row(self._search_tree, ea, f"{ea:#x}", name[1:-1] or "—", None)
+
+    def _selection_changed(self, tree):
+        if tree.selectedItems():
+            other = self._recent_tree if tree is self._result_tree else self._result_tree
+            other.clearSelection()
+        item = self._selected_item()
+        payload = item.data(0, self._user_role) if item else {}
+        label = "Copy selected"
+        if "copy" in payload:
+            source = item.text(0)
+            label = f"Copy signature at {source}" if source.startswith("0x") else f"Copy {source}"
+        self._copy_button.setText(label)
+        self._copy_button.setEnabled("copy" in payload)
+        self._feedback.setText("Enter jumps to the address." if "jump" in payload else "")
+
+    def _selected_item(self):
+        for tree in (self._result_tree, self._recent_tree):
+            selected = tree.selectedItems()
+            if selected:
+                return selected[0]
+        return None
+
+    def _on_row_activated(self, item, _column) -> None:
+        payload = item.data(0, self._user_role)
+        if "jump" in payload:
+            idaapi.jumpto(payload["jump"])
+        elif "copy" in payload:
+            self._copy(payload["copy"])
+
+    def _copy_selected(self) -> None:
+        item = self._selected_item()
+        if item is not None:
+            text = item.data(0, self._user_role).get("copy")
+            if text is not None:
+                self._copy(text)
+
+    def _copy(self, text):
+        ok = Clipboard.set_text(text)
+        self._feedback.setText("Copied to clipboard" if ok else "Could not copy to clipboard.")
+
+    def _add_row(self, tree, ea, left, right, copy_text):
+        item = self._qt[0].QTreeWidgetItem([str(left), str(right)])
+        payload = {}
+        if ea is not None:
+            payload["jump"] = int(ea)
+            item.setFont(0, self._mono)
+        if copy_text is not None:
+            payload["copy"] = copy_text
+            item.setFont(1, self._mono)
+        item.setToolTip(1, copy_text or str(right))
+        item.setData(0, self._user_role, payload)
+        tree.addTopLevelItem(item)
+
+    def show_rows(self, status_text: str, rows) -> None:
+        """Fill the Create page with format or xref rows."""
+        if self._result_tree is None:
+            return
+        self._status_label.setText(status_text)
+        tree = self._result_tree
+        tree.clear()
+        rows = list(rows)
+        xrefs = any(ea is not None for ea, *_ in rows)
+        tree.setHeaderLabels(["Address", "Reference"] if xrefs else ["Format", "Signature"])
+        for row in rows:
+            self._add_row(tree, *row)
+        if tree.topLevelItemCount():
+            tree.setCurrentItem(tree.topLevelItem(0))
+
+    def show_signature_result(
+        self, result: "GeneratedSignature", settings: "SigMakerSettings"
+    ) -> None:
+        if not result.signature:
+            return
+        address = int(result.address) if result.address is not None else None
+        if result.status == GenerationStatus.PARTIAL_ON_CANCEL:
+            status = "Partial signature (NOT unique)"
+        else:
+            status = "Signature"
+        if address is not None:
+            status += f" for {result.address}{_func_name_suffix(address)}"
+        status += f" - {settings_summary(settings)}"
+        rows = [
+            (None, label, text, text)
+            for label, text in render_all_formats(result.signature)
+        ]
+        self.show_rows(status, rows)
+        if self._result_tree is not None:
+            preferred = list(SignatureType).index(settings.preferred_format)
+            self._result_tree.setCurrentItem(self._result_tree.topLevelItem(preferred))
+        self._refresh_recent()
+
+    def _refresh_recent(self) -> None:
+        if self._recent_tree is None:
+            return
+        self._recent_tree.clear()
+        for ea, text in self._plugin._recent.entries():
+            self._add_row(self._recent_tree, None, f"{ea:#x}", text, text)
+
+
+class SigMakerDialog:
+    """The SigMaker window: a floating dialog hosting SigMakerContent.
+
+    Esc dismisses it. Results publish into it only while it is open; the
+    create verbs never open UI on their own.
+    """
+
+    _instance: typing.Optional["SigMakerDialog"] = None
+
+    def __init__(self, plugin: "SigMakerPlugin") -> None:
+        self._plugin = plugin
+        self._dialog = None
+        self._content = SigMakerContent(plugin)
+
+    @classmethod
+    def available(cls) -> bool:
+        if _load_qt() is None:
+            return False
+        try:
+            return callable(_IDA_IS_IDAQ) and _IDA_IS_IDAQ() is True
+        except Exception:
+            return False
+
+    @classmethod
+    def shown(cls) -> typing.Optional["SigMakerDialog"]:
+        return cls._instance
+
+    @classmethod
+    def show(cls, plugin: "SigMakerPlugin") -> typing.Optional["SigMakerDialog"]:
+        if not cls.available():
+            return None
+        if cls._instance is not None and cls._instance._dialog is not None:
+            cls._instance._dialog.raise_()
+            cls._instance._dialog.activateWindow()
+            return cls._instance
+        QtWidgets, QtGui, QtCore = _load_qt()
+        modal = cls(plugin)
+        dialog = QtWidgets.QDialog()
+        dialog.setWindowTitle("SigMaker")
+        attr = getattr(QtCore.Qt, "WA_DeleteOnClose", None)
+        if attr is None:
+            attr = QtCore.Qt.WidgetAttribute.WA_DeleteOnClose
+        dialog.setAttribute(attr)
+        modal._content.build(dialog)
+        dialog.finished.connect(modal._content._search_timer.stop)
+        dialog.finished.connect(lambda *_: cls._clear(modal))
+        dialog.destroyed.connect(lambda *_: cls._clear(modal))
+        dialog.resize(640, 380)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        modal._dialog = dialog
+        cls._instance = modal
+        return modal
+
+    @classmethod
+    def _clear(cls, instance) -> None:
+        if cls._instance is instance:
+            cls._instance = None
+
+    def show_rows(self, status_text: str, rows) -> None:
+        self._content.show_rows(status_text, rows)
+
+    def show_signature_result(
+        self, result: "GeneratedSignature", settings: "SigMakerSettings"
+    ) -> None:
+        self._content.show_signature_result(result, settings)
+
+    def focus_search(self) -> None:
+        self._content.focus_search()
+
+
+class SigMakerSearchDialog:
+    """Focused search surface: input, live count, jumpable matches only."""
+
+    _instance: typing.Optional["SigMakerSearchDialog"] = None
+
+    def __init__(self, plugin: "SigMakerPlugin") -> None:
+        self._plugin = plugin
+        self._dialog = None
+        self._content = SigMakerContent(plugin, search_only=True)
+
+    @classmethod
+    def shown(cls) -> typing.Optional["SigMakerSearchDialog"]:
+        return cls._instance
+
+    @classmethod
+    def show(
+        cls, plugin: "SigMakerPlugin"
+    ) -> typing.Optional["SigMakerSearchDialog"]:
+        if not SigMakerDialog.available():
+            return None
+        if cls._instance is not None and cls._instance._dialog is not None:
+            cls._instance._dialog.raise_()
+            cls._instance._dialog.activateWindow()
+            return cls._instance
+        QtWidgets, QtGui, QtCore = _load_qt()
+        instance = cls(plugin)
+        dialog = QtWidgets.QDialog()
+        dialog.setWindowTitle("SigMaker search")
+        attr = getattr(QtCore.Qt, "WA_DeleteOnClose", None)
+        if attr is None:
+            attr = QtCore.Qt.WidgetAttribute.WA_DeleteOnClose
+        dialog.setAttribute(attr)
+        instance._content.build(dialog)
+        dialog.finished.connect(instance._content._search_timer.stop)
+        dialog.finished.connect(lambda *_: cls._clear(instance))
+        dialog.destroyed.connect(lambda *_: cls._clear(instance))
+        dialog.resize(560, 360)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        instance._dialog = dialog
+        cls._instance = instance
+        return instance
+
+    @classmethod
+    def _clear(cls, instance) -> None:
+        if cls._instance is instance:
+            cls._instance = None
+
+    def focus_search(self) -> None:
+        self._content.focus_search()
+
+
 class ConfigureOperandWildcardBitmaskForm(idaapi.Form):
     """Interactive form to configure wildcardable operands using checkboxes."""
 
@@ -5849,145 +6512,129 @@ AArch64 field wildcards (opt-in, issue 97):
         return 1
 
 
-class ConfigureOptionsForm(idaapi.Form):
-    """Interactive form to configure XREF and signature generation options."""
+def _edit_operand_policy(form_factory, initial: WildcardPolicy) -> WildcardPolicy:
+    """Keep live form callbacks local until the parent settings dialog accepts."""
+    with WildcardPolicy.use(initial):
+        form = form_factory()
+        form.Compile()
+        try:
+            return WildcardPolicy.current() if form.Execute() == 1 else initial
+        finally:
+            form.Free()
 
-    def __init__(self) -> None:
+
+class SettingsForm(idaapi.Form):
+    """Persistent SigMaker settings: quality, scope, output, limits."""
+
+    def __init__(self, store: "SettingsStore") -> None:
         F = idaapi.Form
-
-        # Define the form layout
+        self._pending_settings = store.load()
         form_text = """BUTTON YES* OK
 BUTTON CANCEL Cancel
-Options
+SigMaker Settings
+{FormChangeCb}
+Signature quality:
+<#Enable wildcarding for operands to improve signature stability#Wildcard operands:{cWildcardOperands}>
+<#Wildcard the whole instruction when the operand is encoded into the operator#Wildcard combined instructions:{cWildcardOptimized}>{cQualityGroup}>
+<Operand types...:{bOperandTypes}>
 
-<#Print top X shortest signatures when generating xref signatures#Print top X XREF signatures     :{opt1}>
-<#Stop after reaching X bytes when generating a single signature#Maximum single signature length :{opt2}>
-<#Stop after reaching X bytes when generating xref signatures#Maximum xref signature length   :{opt3}>
-<#Seconds before the first 'Continue?' prompt fires. -1 disables the prompt entirely (default).#Prompt interval (seconds, -1 disables):{opt4}>
+Scope:
+<#Don't stop signature generation when reaching the end of the function#Continue past function end:{cContinueOutside}>
+<#Scope uniqueness and search to the segment containing the anchor#Limit to containing segment:{cScopeSegment}>{cScopeGroup}>
+
+Preferred output format (all formats are always printed; this one goes to the clipboard):
+<#Example - E8 ? ? ? ? 45 33 F6#IDA:{rIDASig}>
+<#Example - E8 ?? ?? ?? ?? 45 33 F6#x64Dbg:{rx64DbgSig}>
+<#C byte array plus x/? string mask#C + mask:{rByteArrayMaskSig}>
+<#C byte array plus bitmask#C + bitmask:{rRawBytesBitmaskSig}>{rPreferredFormat}>
+
+Limits and prompts:
+<#Print top X shortest signatures when generating xref signatures#Top X xref signatures:{nPrintTopX}>
+<#Stop after reaching X bytes when generating a single signature#Max single signature length:{nMaxSingle}>
+<#Stop after reaching X bytes when generating xref signatures#Max xref signature length:{nMaxXref}>
+<#Seconds before the first 'Continue?' prompt fires; -1 disables it#Prompt interval (seconds):{nPromptInterval}>
+<#Show periodic 'Continue?' prompts while generating#Enable continue prompt:{cEnablePrompt}>
+<#When canceling a unique-signature search, output the partial signature with match count#Output partial signature on cancel:{cOutputPartial}>{cPromptGroup}>
 """
-
         self.controls = {
-            "opt1": F.NumericInput(tp=F.FT_DEC),
-            "opt2": F.NumericInput(tp=F.FT_DEC),
-            "opt3": F.NumericInput(tp=F.FT_DEC),
-            "opt4": F.NumericInput(tp=F.FT_DEC),
+            "FormChangeCb": F.FormChangeCb(self.OnFormChange),
+            "cQualityGroup": F.ChkGroupControl(
+                ("cWildcardOperands", "cWildcardOptimized")
+            ),
+            "cScopeGroup": F.ChkGroupControl(("cContinueOutside", "cScopeSegment")),
+            "cPromptGroup": F.ChkGroupControl(("cEnablePrompt", "cOutputPartial")),
+            "rPreferredFormat": F.RadGroupControl(
+                (
+                    "rIDASig",
+                    "rx64DbgSig",
+                    "rByteArrayMaskSig",
+                    "rRawBytesBitmaskSig",
+                )
+            ),
+            "nPrintTopX": F.NumericInput(tp=F.FT_DEC),
+            "nMaxSingle": F.NumericInput(tp=F.FT_DEC),
+            "nMaxXref": F.NumericInput(tp=F.FT_DEC),
+            "nPromptInterval": F.NumericInput(tp=F.FT_DEC),
+            "bOperandTypes": F.ButtonInput(self._on_operand_types),
         }
         super().__init__(form_text, self.controls)
 
-    def ExecuteForm(self) -> int:
-        """Execute the form and apply changes to global variables."""
-
-        # Pre-fill form values
-        self.controls["opt1"].value = SigMakerConfig.print_top_x
-        self.controls["opt2"].value = SigMakerConfig.max_single_signature_length
-        self.controls["opt3"].value = SigMakerConfig.max_xref_signature_length
-        self.controls["opt4"].value = SigMakerConfig.prompt_interval
-
-        result = self.Execute()
-        if result != 1:
-            self.Free()
-            return result
-
-        SigMakerConfig.print_top_x = self.controls["opt1"].value
-        SigMakerConfig.max_single_signature_length = self.controls["opt2"].value
-        SigMakerConfig.max_xref_signature_length = self.controls["opt3"].value
-        SigMakerConfig.prompt_interval = self.controls["opt4"].value
-        self.Free()
-        return result
-
-
-class SignatureMakerForm(idaapi.Form):
-    """Main form presented when the user invokes the SigMaker plugin."""
-
-    def __init__(self) -> None:
-        F = idaapi.Form
-        form_text = (
-            f"""STARTITEM 0
-BUTTON YES* OK
-BUTTON CANCEL Cancel
-{PLUGIN_NAME} v{PLUGIN_VERSION} {"(SIMD ENABLED)" if _Speedups.current().available else "(NO SIMD SPEEDUP)"}"""
-            + r"""
-{FormChangeCb}
-Select action:
-<#Select an address, and create a code signature for it#Create unique signature for current code address:{rCreateUniqueSig}>
-<#Select an address or variable, and create code signatures for its references. Will output the shortest 5 signatures#Find shortest XREF signature for current data or code address:{rFindXRefSig}>
-<#Select 1+ instructions, and copy the bytes using the specified output format#Copy selected code:{rCopyCode}>
-<#Paste any string containing your signature/mask and find matches#Search for a signature:{rSearchSignature}>
-<#Find the shortest unique signature anywhere inside the current function, with automatic xref fallback if the function body is not unique#Find shortest unique signature for current function:{rFindFunctionSig}>{rAction}>
-
-Output format:
-<#Example - E8 ? ? ? ? 45 33 F6 66 44 89 34 33#IDA Signature:{rIDASig}>
-<#Example - E8 ?? ?? ?? ?? 45 33 F6 66 44 89 34 33#x64Dbg Signature:{rx64DbgSig}>
-<#Example - \\\xE8\\\x00\\\x00\\\x00\\\x00\\\x45\\\x33\\\xF6\\\x66\\\x44\\\x89\\\x34\\\x33 x????xxxxxxxx#C Byte Array String Signature + String mask:{rByteArrayMaskSig}>
-<#Example - 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xF6, 0x66, 0x44, 0x89, 0x34, 0x33 0b1111111100001#C Bytes Signature + Bitmask:{rRawBytesBitmaskSig}>{rOutputFormat}>
-
-Quick Options:
-<#Enable wildcarding for operands, to improve stability of created signatures#Wildcards for operands:{cWildcardOperands}>
-<#Don't stop signature generation when reaching end of function#Continue when leaving function scope:{cContinueOutside}>
-<#Wildcard the whole instruction when the operand (usually a register) is encoded into the operator#Wildcard optimized / combined instructions:{cWildcardOptimized}>
-<#Opt-in -- show periodic 'Continue?' prompts while generating. Default is a wait-box with a Cancel button.#Enable continue prompt (opt-in):{cEnablePrompt}>
-<#Opt-in -- when you cancel a unique-signature search, output the partial signature (with match count) instead of nothing. Default off. (Issue #22)#Output partial signature on cancel (opt-in):{cOutputPartialOnCancel}>
-<#Opt-in -- scope to the segment containing the anchor instead of the whole database, so functions duplicated across segments (e.g. a boot section and a main section) can be signed. Creation checks uniqueness within that segment; Search is scoped to the segment under your cursor. (Issue #64)#Limit uniqueness and search to the containing segment (opt-in):{cScopeToSegment}>{cGroupOptions}>
-
-<Operand types...:{bOperandTypes}><Other options...:{bOtherOptions}>
-"""
-        )
-        controls = {
-            "cVersion": F.StringLabel(PLUGIN_VERSION),
-            "FormChangeCb": F.FormChangeCb(self.OnFormChange),
-            "rAction": F.RadGroupControl(
-                (
-                    "rCreateUniqueSig",
-                    "rFindXRefSig",
-                    "rCopyCode",
-                    "rSearchSignature",
-                    "rFindFunctionSig",
-                )
-            ),
-            "rOutputFormat": F.RadGroupControl(
-                ("rIDASig", "rx64DbgSig", "rByteArrayMaskSig", "rRawBytesBitmaskSig")
-            ),
-            "cGroupOptions": idaapi.Form.ChkGroupControl(
-                (
-                    "cWildcardOperands",
-                    "cContinueOutside",
-                    "cWildcardOptimized",
-                    "cEnablePrompt",
-                    "cOutputPartialOnCancel",
-                    "cScopeToSegment",
-                ),
-                # Bits: 1 (wildcards) + 4 (wildcard optimized). Bit 8 (enable
-                # prompt) and bit 16 (output partial on cancel) default OFF.
-                value=5,
-            ),
-            "bOperandTypes": F.ButtonInput(self.ConfigureOperandWildcardBitmask),
-            "bOtherOptions": F.ButtonInput(self.ConfigureOptions),
-        }
-        super().__init__(form_text, controls)
-
     def OnFormChange(self, fid: int) -> int:
-        """Optional form change handler; currently unused."""
         return 1
 
-    def ConfigureOperandWildcardBitmask(self, code: int = 0) -> int:
-        form = ConfigureOperandWildcardBitmaskForm()
+    def _on_operand_types(self, code: int = 0) -> None:
+        initial = self._pending_settings.operand_policy()
+        policy = _edit_operand_policy(ConfigureOperandWildcardBitmaskForm, initial)
+        if policy is not initial:
+            self._pending_settings = self._pending_settings.with_policy(policy)
+
+    @classmethod
+    def edit(cls, store: "SettingsStore") -> bool:
+        """Open the dialog seeded from the store; persist on OK."""
+        form = cls(store)
+        settings = form._pending_settings
         form.Compile()
+        form.cQualityGroup.value = (1 if settings.wildcard_operands else 0) | (
+            2 if settings.wildcard_optimized else 0
+        )
+        form.cScopeGroup.value = (
+            1 if settings.continue_outside_of_function else 0
+        ) | (2 if settings.scope_to_segment else 0)
+        form.cPromptGroup.value = (1 if settings.enable_continue_prompt else 0) | (
+            2 if settings.output_partial_on_cancel else 0
+        )
+        form.rPreferredFormat.value = list(SignatureType).index(
+            settings.preferred_format
+        )
+        form.nPrintTopX.value = settings.print_top_x
+        form.nMaxSingle.value = settings.max_single_signature_length
+        form.nMaxXref.value = settings.max_xref_signature_length
+        form.nPromptInterval.value = settings.prompt_interval
+
         ok = form.Execute()
-        if not ok:
-            return 0
-        return 1
-
-    def ConfigureOptions(self, code: int = 0) -> int:
-        """Launch the options configuration form."""
-        form = ConfigureOptionsForm()
-        form.Compile()
-        return form.ExecuteForm()
-
-    def __enter__(self) -> "SignatureMakerForm":
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.Free()
+        if ok == 1:
+            store.save(
+                dataclasses.replace(
+                    form._pending_settings,
+                    wildcard_operands=bool(form.cQualityGroup.value & 1),
+                    wildcard_optimized=bool(form.cQualityGroup.value & 2),
+                    continue_outside_of_function=bool(form.cScopeGroup.value & 1),
+                    scope_to_segment=bool(form.cScopeGroup.value & 2),
+                    enable_continue_prompt=bool(form.cPromptGroup.value & 1),
+                    output_partial_on_cancel=bool(form.cPromptGroup.value & 2),
+                    preferred_format=SignatureType.at(
+                        int(form.rPreferredFormat.value)
+                    ),
+                    print_top_x=int(form.nPrintTopX.value),
+                    max_single_signature_length=int(form.nMaxSingle.value),
+                    max_xref_signature_length=int(form.nMaxXref.value),
+                    prompt_interval=int(form.nPromptInterval.value),
+                )
+            )
+            if form._pending_settings.wildcard_policy_mask != _SETTINGS_UNSET_MASK:
+                WildcardPolicy.set_current(form._pending_settings.operand_policy())
+        form.Free()
+        return ok == 1
 
 
 class _ActionHandler(idaapi.action_handler_t):
@@ -6017,17 +6664,20 @@ class _ActionHandler(idaapi.action_handler_t):
 
 
 class _PopupHook(idaapi.UI_Hooks):
-    """Hook used to attach actions to IDA pop-ups."""
+    """Hook attaching an ordered list of actions (with separators) to popups."""
 
     def __init__(
         self,
-        action_name: str,
+        action_names,
         predicate=None,
         widget_populator=None,
         category: typing.Optional[str] = None,
     ) -> None:
         super().__init__()
-        self.action_name = action_name
+        if isinstance(action_names, str):
+            action_names = (action_names,)
+        #: Ordered action names; None entries request a menu separator.
+        self.action_names = tuple(action_names)
         self.predicate = predicate or self.is_disassembly_widget
         self.widget_populator = widget_populator or self._default_populator
         self.category = category
@@ -6038,15 +6688,24 @@ class _PopupHook(idaapi.UI_Hooks):
         return idaapi.get_widget_type(widget) == idaapi.BWN_DISASM
 
     def term(self) -> None:
-        idaapi.unregister_action(self.action_name)
+        for name in self.action_names:
+            if name is not None:
+                idaapi.unregister_action(name)
 
     @staticmethod
     def _default_populator(instance, widget, popup_handle, ctx) -> None:
-        if instance.predicate(widget, popup_handle, ctx):
-            args = [widget, popup_handle, instance.action_name]
-            if instance.category:
-                args.append(f"{instance.category}/")
-            idaapi.attach_action_to_popup(*args)
+        if not instance.predicate(widget, popup_handle, ctx):
+            return
+        path = f"{instance.category}/" if instance.category else None
+        for name in instance.action_names:
+            args = [widget, popup_handle, name]
+            if path:
+                args.append(path)
+            # name=None attaches a separator at the given path. Guarded so an
+            # API refusal degrades to grouped-without-separators instead of
+            # breaking the whole popup.
+            with contextlib.suppress(Exception):
+                idaapi.attach_action_to_popup(*args)
 
     def finish_populating_widget_popup(self, widget, popup_handle, ctx=None) -> None:
         return self.widget_populator(self, widget, popup_handle, ctx)
@@ -6057,23 +6716,33 @@ class SigMakerPlugin(idaapi.plugin_t):
 
     flags = idaapi.PLUGIN_KEEP
     comment = f"{PLUGIN_NAME} v{PLUGIN_VERSION} for IDA Pro by {PLUGIN_AUTHOR}"
-    help = "Select location in disassembly and press CTRL+ALT+S to open menu"
+    help = (
+        "Ctrl-Alt-S creates a signature at the cursor; right-click for the "
+        "SigMaker menu."
+    )
     wanted_name = PLUGIN_NAME
-    wanted_hotkey = "Ctrl-Alt-S"
+    wanted_hotkey = ""
 
-    ACTION_SHOW_SIGMAKER: str = "pysigmaker:show"
+    ACTION_CREATE_CURSOR: str = "pysigmaker:create_cursor"
+    ACTION_CREATE_FUNCTION: str = "pysigmaker:create_function"
+    ACTION_CREATE_XREFS: str = "pysigmaker:create_xrefs"
+    ACTION_COPY_SELECTION: str = "pysigmaker:copy_selection"
+    ACTION_SEARCH: str = "pysigmaker:search"
+    ACTION_SETTINGS: str = "pysigmaker:settings"
+    ACTION_SHOW: str = "pysigmaker:show"
     ACTION_START_PROFILING: str = "pysigmaker:start_profiling"
     ACTION_STOP_PROFILING: str = "pysigmaker:stop_profiling"
     ACTION_PSEUDOCODE_SELECTION_SIG: str = "pysigmaker:pseudocode_selection_sig"
     ACTION_PSEUDOCODE_FUNCTION_SIG: str = "pysigmaker:pseudocode_function_sig"
     ACTION_CROSS_BUILD_SIG: str = "pysigmaker:cross_build_sig"
 
-    #: Settings from the last dialog run, reused by the right-click actions
-    #: that skip the dialog. None until the dialog has been opened once.
-    _last_config: typing.Optional[SigMakerConfig] = None
-
     def init(self) -> int:
         _Speedups.show_remediation()
+        self._recent = RecentSignatures()
+        self._settings_store: SettingsStore = RegistrySettingsStore()
+        stored = self._settings_store.load()
+        if stored.wildcard_policy_mask != _SETTINGS_UNSET_MASK:
+            WildcardPolicy.set_current(stored.operand_policy())
         self._register_actions()
         # Attach actions to the disassembly right-click popup via live UI
         # hooks rather than a one-shot attach_action_to_menu at init. The
@@ -6082,9 +6751,23 @@ class SigMakerPlugin(idaapi.plugin_t):
         # does, and as d810 does for its submenu) is the reliable pattern.
         # The profiling actions live under a "SigMaker/" submenu.
         self._hooks = self._init_hooks(
-            _PopupHook(self.ACTION_SHOW_SIGMAKER, category="SigMaker"),
-            _PopupHook(self.ACTION_START_PROFILING, category="SigMaker"),
-            _PopupHook(self.ACTION_STOP_PROFILING, category="SigMaker"),
+            _PopupHook(
+                (
+                    self.ACTION_CREATE_CURSOR,
+                    self.ACTION_CREATE_FUNCTION,
+                    self.ACTION_CREATE_XREFS,
+                    self.ACTION_COPY_SELECTION,
+                    None,
+                    self.ACTION_SEARCH,
+                    None,
+                    self.ACTION_SETTINGS,
+                    self.ACTION_SHOW,
+                    None,
+                    self.ACTION_START_PROFILING,
+                    self.ACTION_STOP_PROFILING,
+                ),
+                category="SigMaker",
+            ),
             # Issue #100: only offered where it works (AArch64 for now).
             _PopupHook(
                 self.ACTION_CROSS_BUILD_SIG,
@@ -6107,6 +6790,7 @@ class SigMakerPlugin(idaapi.plugin_t):
                 predicate=_PseudocodeView.function_popup_predicate,
             ),
         )
+        self._maybe_show_migration_notice()
         return idaapi.PLUGIN_KEEP
 
     def _init_hooks(self, *hooks) -> typing.Tuple[idaapi.UI_Hooks, ...]:
@@ -6118,39 +6802,102 @@ class SigMakerPlugin(idaapi.plugin_t):
         for hook in hooks:
             hook.unhook()
 
-    def _register_actions(self) -> None:
-        self._deregister_actions()
-        idaapi.register_action(
-            idaapi.action_desc_t(
-                self.ACTION_SHOW_SIGMAKER,
-                "SigMaker",
-                _ActionHandler(self.run),
-                # No hotkey here: wanted_hotkey already binds Ctrl-Alt-S to the
-                # Edit/Plugins/Signature Maker (py) entry. Binding it again on
-                # this action makes IDA flag a shortcut conflict and disable one.
+    def _action_specs(self):
+        """(id, label, hotkey, tooltip, handler, always_enabled)."""
+        return (
+            (
+                self.ACTION_CREATE_CURSOR,
+                "Signature at cursor",
+                "Ctrl-Alt-S",
+                "Create a unique signature for the current address.",
+                self._action_create_cursor,
+                False,
+            ),
+            (
+                self.ACTION_CREATE_FUNCTION,
+                "Signature for function",
                 None,
-                "Show the signature maker dialog.",
-                154,
-            )
-        )
-        idaapi.register_action(
-            idaapi.action_desc_t(
+                "Shortest unique signature inside the current function.",
+                self._action_create_function,
+                False,
+            ),
+            (
+                self.ACTION_CREATE_XREFS,
+                "Xref signatures",
+                None,
+                "Shortest signatures referencing the current address.",
+                self._action_create_xrefs,
+                False,
+            ),
+            (
+                self.ACTION_COPY_SELECTION,
+                "Copy selection as signature",
+                None,
+                "Format the selected byte range as a signature.",
+                self._action_copy_selection,
+                False,
+            ),
+            (
+                self.ACTION_SEARCH,
+                "Search for signature...",
+                "Ctrl-Alt-F",
+                "Search the database for a signature in any supported format.",
+                self._action_search,
+                False,
+            ),
+            (
+                self.ACTION_SETTINGS,
+                "Settings...",
+                None,
+                "SigMaker preferences (persisted).",
+                self._action_settings,
+                True,
+            ),
+            (
+                self.ACTION_SHOW,
+                "Show SigMaker",
+                None,
+                "Open the SigMaker window.",
+                self._action_show,
+                True,
+            ),
+            (
                 self.ACTION_START_PROFILING,
                 "Start Profiling",
-                _ActionHandler(self._action_start_profiling, always_enabled=True),
                 None,
                 "Start a cProfile session capturing subsequent SigMaker activity.",
-            )
-        )
-        idaapi.register_action(
-            idaapi.action_desc_t(
+                self._action_start_profiling,
+                True,
+            ),
+            (
                 self.ACTION_STOP_PROFILING,
                 "Stop Profiling",
-                _ActionHandler(self._action_stop_profiling, always_enabled=True),
                 None,
                 "Stop the active cProfile session and write the dump to the user IDA dir.",
-            )
+                self._action_stop_profiling,
+                True,
+            ),
         )
+
+    def _register_actions(self) -> None:
+        for surface in (SigMakerDialog.shown(), SigMakerSearchDialog.shown()):
+            if surface is not None:
+                surface._content._search_timer.stop()
+                surface._dialog.close()
+        self._deregister_actions()
+        for name, label, hotkey, tooltip, handler, always in self._action_specs():
+            idaapi.register_action(
+                idaapi.action_desc_t(
+                    name,
+                    label,
+                    _ActionHandler(handler, always_enabled=always),
+                    hotkey,
+                    tooltip,
+                    154,
+                )
+            )
+        # Outside the spec table: these two are gated to the decompiler
+        # view, which the table has no column for.
         idaapi.register_action(
             idaapi.action_desc_t(
                 self.ACTION_PSEUDOCODE_SELECTION_SIG,
@@ -6191,12 +6938,21 @@ class SigMakerPlugin(idaapi.plugin_t):
         )
 
     def _deregister_actions(self) -> None:
-        idaapi.unregister_action(self.ACTION_SHOW_SIGMAKER)
-        idaapi.unregister_action(self.ACTION_START_PROFILING)
-        idaapi.unregister_action(self.ACTION_STOP_PROFILING)
+        for spec in self._action_specs():
+            idaapi.unregister_action(spec[0])
         idaapi.unregister_action(self.ACTION_PSEUDOCODE_SELECTION_SIG)
         idaapi.unregister_action(self.ACTION_PSEUDOCODE_FUNCTION_SIG)
         idaapi.unregister_action(self.ACTION_CROSS_BUILD_SIG)
+
+    def _action_settings(self, ctx=None) -> None:
+        previous_scope = self._settings_store.load().scope_to_segment
+        if not SettingsForm.edit(self._settings_store):
+            return
+        scope = self._settings_store.load().scope_to_segment
+        if scope != previous_scope:
+            for surface in (SigMakerDialog.shown(), SigMakerSearchDialog.shown()):
+                if surface is not None:
+                    surface._content._segment_only.setChecked(scope)
 
     def _action_start_profiling(self, ctx=None) -> None:
         start_profiling()
@@ -6205,99 +6961,175 @@ class SigMakerPlugin(idaapi.plugin_t):
         stop_profiling()
 
     def run(self, ctx) -> None:
-        """Entry point called when the user activates the plugin."""
-        with SignatureMakerForm() as form:
-            form.Compile()
-            ok = form.Execute()
-            if not ok:
-                return
+        """Edit > Plugins entry point: opens the SigMaker window."""
+        self._action_show()
 
-            action = Action(int(form.rAction.value))  # type: ignore
-            output_format = form.rOutputFormat.value  # type: ignore
-            wildcard_operands = bool(form.cGroupOptions.value & 1)  # type: ignore
-            continue_outside_of_function = bool(form.cGroupOptions.value & 2)  # type: ignore
-            wildcard_optimized = bool(form.cGroupOptions.value & 4)  # type: ignore
-            enable_continue_prompt = bool(form.cGroupOptions.value & 8)  # type: ignore
-            output_partial_on_cancel = bool(form.cGroupOptions.value & 16)  # type: ignore
-            scope_to_segment = bool(form.cGroupOptions.value & 32)  # type: ignore
+    def _action_create_cursor(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_create_unique, settings.to_config())
+        self._append_settings_line(settings)
 
-        # Create SigMakerConfig
-        config = SigMakerConfig(
-            output_format=SignatureType.at(int(output_format)),
-            wildcard_operands=wildcard_operands,
-            continue_outside_of_function=continue_outside_of_function,
-            wildcard_optimized=wildcard_optimized,
-            enable_continue_prompt=enable_continue_prompt,
-            output_partial_on_cancel=output_partial_on_cancel,
-            scope_to_segment=scope_to_segment,
-        )
-        self._last_config = config
+    def _action_create_function(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._run_find_function_sig, settings.to_config())
+        self._append_settings_line(settings)
 
-        ui_token = _UI_SERVICES_CTX.set(_ida_ui_services())
-        try:
-            if action == Action.CREATE_UNIQUE:
-                ea = idaapi.get_screen_ea()
-                policy = (
-                    GenerationPolicy.permissive()
-                    if config.output_partial_on_cancel
-                    else GenerationPolicy.strict()
-                )
-                # ProgressBox inside UniqueSignatureGenerator.generate owns
-                # the wait box; no outer wrapper needed.
-                signature = SignatureMaker().make_signature(
-                    ea, config, policy=policy
-                )
-                signature.display(config)
-            elif action == Action.FIND_XREF:
-                ea = idaapi.get_screen_ea()
-                signatures = XrefFinder().find_xrefs(ea, config)
-                signatures.display(cfg=config)
-            elif action == Action.COPY_RANGE:
-                start, end = self.get_selected_addresses(idaapi.get_current_viewer())
-                if start and end:
-                    with ProgressDialog(
-                        "Copy selected code\n\n"
-                        "Building a signature for the selected address "
-                        "range.\n\n"
-                        "Press Cancel to stop"
-                    ):
-                        signature = SignatureMaker().make_signature(
-                            start, config, end=end
-                        )
-                    signature.display(config)
-                else:
-                    idaapi.msg("Select a range to copy the code!\n")
-            elif action == Action.SEARCH:
-                input_signature = idaapi.ask_str(
-                    "", idaapi.HIST_SRCH, "Enter a signature"
-                )
-                if input_signature:
-                    # Reuse the "containing segment" opt-in to scope the search
-                    # to the segment under the cursor (issue #64).
-                    scope_ea = (
-                        idaapi.get_screen_ea()
-                        if config.scope_to_segment
-                        else None
+    def _action_create_xrefs(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+
+        def run_and_publish(cfg: SigMakerConfig) -> None:
+            ea = idaapi.get_screen_ea()
+            signatures = XrefFinder().find_xrefs(ea, cfg)
+            signatures.display(cfg=cfg)
+            panel = self._result_surface()
+            if panel is not None:
+                top = signatures.signatures[: cfg.print_top_x]
+                rows = [
+                    (
+                        int(gen.address),
+                        f"{int(gen.address):#x}",
+                        f"{len(gen.signature)} bytes",
+                        format(gen.signature, settings.preferred_format.value),
                     )
-                    searcher = SignatureSearcher.from_signature(input_signature)
-                    results = searcher.search(scope_ea=scope_ea)
-                    results.display()
-                else:
-                    idaapi.msg("No signature entered!\n")
-            elif action == Action.FIND_FUNCTION_SIG:
-                self._run_find_function_sig(config)
-            else:
-                idaapi.msg("Invalid action!\n")
-        except Unexpected as e:
-            idaapi.msg(f"Error: {str(e)}\n")
-        except UserCanceledError:
-            # User cancellation is expected, not an error
-            idaapi.msg("Operation canceled by user\n")
-        except Exception as e:
-            LOGGER.error("Exception occurred: %s%s%s", e, os.linesep, traceback.format_exc())
+                    for gen in top
+                    if gen.address is not None
+                ]
+                panel.show_rows(
+                    f"Xref signatures into {ea:#x} "
+                    f"({len(signatures.signatures)} found)",
+                    rows,
+                )
+
+        self._run_with_ui(run_and_publish, settings.to_config())
+        self._append_settings_line(settings)
+
+    def _action_copy_selection(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_copy_selection, settings.to_config())
+        self._append_settings_line(settings)
+
+    def _action_search(self, ctx=None) -> None:
+        surface = (
+            SigMakerDialog.show(self)
+            if SigMakerDialog.shown() is not None
+            else SigMakerSearchDialog.show(self)
+        )
+        if surface is not None:
+            surface.focus_search()
             return
-        finally:
-            _UI_SERVICES_CTX.reset(ui_token)
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_search, settings.to_config())
+
+    def _action_show(self, ctx=None) -> None:
+        if SigMakerDialog.show(self) is None:
+            idaapi.msg(
+                "SigMaker window unavailable (no GUI/Qt); "
+                "use the right-click menu actions.\n"
+            )
+
+    def _result_surface(self):
+        """The SigMaker window, only if it is already open.
+
+        Create verbs never open UI on their own; results always reach the
+        Output window and clipboard regardless.
+        """
+        return SigMakerDialog.shown()
+
+    def _append_settings_line(self, settings: SigMakerSettings) -> None:
+        idaapi.msg(f"  (settings: {settings_summary(settings)})\n")
+
+    def _publish_to_panel(
+        self, result: GeneratedSignature, settings: SigMakerSettings
+    ) -> None:
+        if (
+            result.signature
+            and result.address is not None
+            and result.status == GenerationStatus.UNIQUE
+        ):
+            self._recent.add(
+                int(result.address),
+                format(result.signature, settings.preferred_format.value),
+            )
+        surface = self._result_surface()
+        if surface is not None:
+            surface.show_signature_result(result, settings)
+
+    def _print_other_formats(
+        self, result: GeneratedSignature, cfg: SigMakerConfig
+    ) -> None:
+        """Print every format except the preferred one under the main line."""
+        if not result.signature or result.status != GenerationStatus.UNIQUE:
+            return
+        for label, text in render_all_formats(result.signature):
+            if label == _FORMAT_LABELS[cfg.output_format]:
+                continue
+            idaapi.msg(f"  {label}: {text}\n")
+
+    def _maybe_show_migration_notice(self) -> None:
+        try:
+            if ida_registry.reg_read_string(_MIGRATION_NOTICE_VALUE):
+                return
+        except Exception:
+            return
+        idaapi.msg(
+            "SigMaker: Ctrl-Alt-S now creates a signature at the cursor "
+            "directly. Right-click > SigMaker for all actions, or "
+            "Edit > Plugins > Signature Maker for the SigMaker window.\n"
+        )
+        with contextlib.suppress(Exception):
+            ida_registry.reg_write_string(_MIGRATION_NOTICE_VALUE, "1")
+
+    def _run_with_ui(self, fn, cfg: SigMakerConfig) -> None:
+        """Install interactive UI services and normalize error reporting."""
+        with self._action_scope():
+            fn(cfg)
+
+    def _do_create_unique(self, cfg: SigMakerConfig) -> None:
+        ea = idaapi.get_screen_ea()
+        policy = (
+            GenerationPolicy.permissive()
+            if cfg.output_partial_on_cancel
+            else GenerationPolicy.strict()
+        )
+        # ProgressBox inside UniqueSignatureGenerator.generate owns the
+        # wait box; no outer wrapper needed.
+        signature = SignatureMaker().make_signature(ea, cfg, policy=policy)
+        signature.display(cfg)
+        self._print_other_formats(signature, cfg)
+        self._publish_to_panel(signature, self._settings_store.load())
+
+    def _do_find_xrefs(self, cfg: SigMakerConfig) -> None:
+        ea = idaapi.get_screen_ea()
+        signatures = XrefFinder().find_xrefs(ea, cfg)
+        signatures.display(cfg=cfg)
+
+    def _do_copy_selection(self, cfg: SigMakerConfig) -> None:
+        start, end = self.get_selected_addresses(idaapi.get_current_viewer())
+        if start and end:
+            with ProgressDialog(
+                "Copy selected code\n\n"
+                "Building a signature for the selected address "
+                "range.\n\n"
+                "Press Cancel to stop"
+            ):
+                signature = SignatureMaker().make_signature(start, cfg, end=end)
+            signature.display(cfg)
+            self._print_other_formats(signature, cfg)
+            self._publish_to_panel(signature, self._settings_store.load())
+        else:
+            idaapi.msg("Select a range to copy the code!\n")
+
+    def _do_search(self, cfg: SigMakerConfig) -> None:
+        input_signature = idaapi.ask_str("", idaapi.HIST_SRCH, "Enter a signature")
+        if input_signature:
+            # Reuse the "containing segment" opt-in to scope the search
+            # to the segment under the cursor (issue #64).
+            scope_ea = idaapi.get_screen_ea() if cfg.scope_to_segment else None
+            searcher = SignatureSearcher.from_signature(input_signature)
+            results = searcher.search(scope_ea=scope_ea)
+            results.display()
+        else:
+            idaapi.msg("No signature entered!\n")
 
     def _run_find_function_sig(self, config: SigMakerConfig) -> None:
         """Action.FIND_FUNCTION_SIG: shortest unique sig within the function,
@@ -6308,7 +7140,9 @@ class SigMakerPlugin(idaapi.plugin_t):
             idaapi.msg("Place cursor inside a function first.\n")
             return
 
-        if self._print_shortest_function_signature(pfn, config) is not None:
+        result = self._print_shortest_function_signature(pfn, config)
+        if result is not None:
+            self._publish_to_panel(result, self._settings_store.load())
             return
         idaapi.msg(
             f"No unique signature inside function "
@@ -6325,6 +7159,7 @@ class SigMakerPlugin(idaapi.plugin_t):
                 f"Xref signature into {hex(pfn.start_ea)} (from {best.address}):\n"
             )
             best.display(config)
+            self._publish_to_panel(best, self._settings_store.load())
         else:
             idaapi.msg(
                 f"No unique signature found for function {hex(pfn.start_ea)} "
@@ -6350,9 +7185,9 @@ class SigMakerPlugin(idaapi.plugin_t):
             _UI_SERVICES_CTX.reset(ui_token)
 
     def _quick_config(self) -> SigMakerConfig:
-        """Config for the actions that skip the dialog: whatever the dialog was
-        last run with, else its defaults."""
-        return self._last_config or SigMakerConfig.quick_defaults()
+        """Config for the pseudocode right-click actions: the persisted
+        settings, same as every other verb reads."""
+        return self._settings_store.load().to_config()
 
     def _action_pseudocode_selection_sig(self, ctx=None) -> None:
         """Right-click with a pseudocode selection: signature for exactly the
@@ -6384,6 +7219,8 @@ class SigMakerPlugin(idaapi.plugin_t):
                     start_ea, config, end=end_ea
                 )
             signature.display(config)
+            self._print_other_formats(signature, config)
+            self._publish_to_panel(signature, self._settings_store.load())
             self._report_uniqueness(signature, config, scope_ea=start_ea)
 
     def _action_pseudocode_function_sig(self, ctx=None) -> None:
@@ -6491,6 +7328,8 @@ class SigMakerPlugin(idaapi.plugin_t):
         function_sig = self._print_shortest_function_signature(pfn, config)
         if function_sig is None:
             idaapi.msg(f"No unique signature inside function {hex(pfn.start_ea)}\n")
+        else:
+            self._publish_to_panel(function_sig, self._settings_store.load())
 
         # XrefFinder opens its own bounded preflight wait box, then each
         # candidate generator owns its cancelable wait box.
@@ -6507,6 +7346,10 @@ class SigMakerPlugin(idaapi.plugin_t):
             idaapi.msg("Copied the function signature to the clipboard.\n")
 
     def term(self) -> None:
+        for surface in (SigMakerDialog.shown(), SigMakerSearchDialog.shown()):
+            if surface is not None:
+                surface._content._search_timer.stop()
+                surface._dialog.close()
         self._deregister_actions()
         self._deinit_hooks(*self._hooks)
 

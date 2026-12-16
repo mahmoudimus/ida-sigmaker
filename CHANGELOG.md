@@ -4,6 +4,17 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 ## [Unreleased]
 
+## [1.17.2] - 2026-12-16
+
+### Fixed
+
+- SigMaker now checks that the optional native scanner returns the earliest match. If a stale extension fails this check, SigMaker reports the problem and falls back to Python.
+
+### Changed
+
+- ARM64 scans skip lane-mask construction when a vector contains no candidates. Exact patterns with matching first and last bytes can use a different interior byte to filter candidates in repeated padding.
+- The native scanner releases the Python GIL when scanning immutable bytes or contiguous views backed by bytes. Mutable buffers retain the GIL.
+
 ## [1.17.1] - 2026-12-15
 
 ### Fixed
@@ -88,7 +99,8 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 - **PyPI builds now run only for published releases.** Ordinary successful tests on `main` no longer launch an untagged wheel build, and the HCLI manifest version and exact PyPI dependency pin are synchronized from `sigmaker.__version__` during release preparation.
 
-[Unreleased]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.17.1...HEAD
+[Unreleased]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.17.2...HEAD
+[1.17.2]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.17.1...v1.17.2
 [1.17.1]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.17.0...v1.17.1
 [1.17.0]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.16.0...v1.17.0
 [1.16.0]: https://github.com/mahmoudimus/ida-sigmaker/compare/v1.15.1...v1.16.0

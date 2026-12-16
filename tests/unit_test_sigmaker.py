@@ -989,6 +989,44 @@ class TestSimdScanBytes(CoveredUnitTest):
                 start += hit + 1
             self.assertEqual(offsets, expected)
 
+    @unittest.skipUnless(
+        getattr(sys, "_is_gil_enabled", lambda: True)(), "requires the GIL"
+    )
+    def test_scan_releases_gil_only_for_immutable_storage(self):
+        # The observer can run between set() and is_set() only when the
+        # native scan drops the GIL. A read-only view can still wrap mutable data.
+        self.assertTrue(_speedups_module().SCAN_BYTES_RELEASES_GIL)
+        scan = _speedups_module().scan_bytes
+        sig = _speedups_signature("F?", 1)
+        payload = bytes(16 * 1024 * 1024)
+        mutable = bytearray(payload)
+        for view, expected in (
+            (payload, True),
+            (memoryview(payload)[1:], True),
+            (mutable, False),
+            (memoryview(mutable).toreadonly(), False),
+        ):
+            start = threading.Event()
+            observed = threading.Event()
+
+            def observe():
+                start.wait()
+                observed.set()
+
+            observer = threading.Thread(target=observe)
+            observer.start()
+            interval = sys.getswitchinterval()
+            try:
+                sys.setswitchinterval(1.0)
+                start.set()
+                result = scan(view, sig)
+                ran = observed.is_set()
+            finally:
+                sys.setswitchinterval(interval)
+                observer.join()
+            self.assertEqual(result, -1)
+            self.assertEqual(ran, expected, type(view))
+
     def test_scan_every_vector_lane_and_tail(self):
         # In a baseline x86 build, runtime AVX2 dispatch still owes 32 lanes.
         level = _speedups_module().simd_best_level()

@@ -13,6 +13,7 @@ from sigmaker._speedups.simd_scan cimport Signature, SimdLevel, simd_support_bes
 # Inclusive protocol range supported by this compiled extension. Keep this
 # independent from package versions so a standalone plugin can validate the
 # exact module it loaded before calling any optional kernels.
+SCAN_BYTES_RELEASES_GIL = True  # bytes and contiguous views over bytes only
 SPEEDUPS_API_MIN = 1
 SPEEDUPS_API_MAX = 1
 
@@ -658,6 +659,19 @@ def simd_best_level() -> int:
     return <int>simd_support_best_level()
 
 
+cdef inline const uint8_t* _scan_dispatch(
+    int kind, const uint8_t* s, const uint8_t* e,
+    const uint8_t* p, const uint8_t* m, size_t k
+) noexcept nogil:
+    if kind == SimdLevel.SIMD_X86_AVX2:
+        return _avx_search(s, e, p, m, k)
+    if kind == SimdLevel.SIMD_ARM_NEON:
+        return _neon_search(s, e, p, m, k)
+    if kind == SimdLevel.SIMD_X86_SSE2:
+        return _sse2_search(s, e, p, m, k)
+    return _scan_range(s, e, p, m, k)
+
+
 def scan_bytes(const unsigned char[:] data_view, Signature sig) -> int:
     """Scan a memoryview buffer for a signature pattern.
 
@@ -704,7 +718,6 @@ def scan_bytes(const unsigned char[:] data_view, Signature sig) -> int:
     cdef const uint8_t* p = sig._data_ptr()
     cdef const uint8_t* m = sig._mask_ptr()
     cdef const uint8_t* hit
-    cdef int lvl
 
     # Ignore unconstrained edges when choosing anchors. Shorten the data
     # window by the same amounts to preserve the original legal starts.
@@ -729,26 +742,18 @@ def scan_bytes(const unsigned char[:] data_view, Signature sig) -> int:
     ):
         kind = 1
     if kind == 0:
-        # Auto-select based on runtime/compile-time conservative probe
-        lvl = simd_best_level()
-        if lvl == SimdLevel.SIMD_X86_AVX2:
-            hit = _avx_search(s, e, p, m, k)
-        elif lvl == SimdLevel.SIMD_ARM_NEON:
-            hit = _neon_search(s, e, p, m, k)
-        elif lvl == SimdLevel.SIMD_X86_SSE2:
-            hit = _sse2_search(s, e, p, m, k)
-        else:
-            hit = _scan_range(s, e, p, m, k)
-    elif kind == 1:    # SCALAR
-        hit = _scan_range(s, e, p, m, k)
-    elif kind == 2:    # SSE2
-        hit = _sse2_search(s, e, p, m, k)
-    elif kind == 3:    # AVX2
-        hit = _avx_search(s, e, p, m, k)
-    elif kind == 4:    # NEON
-        hit = _neon_search(s, e, p, m, k)
+        kind = <int>simd_support_best_level()
+
+    # The view pins the exporter and sig owns its pattern for this call.
+    # A read-only view alone does not guarantee immutable backing storage.
+    cdef object owner = data_view.base
+    if type(owner) is memoryview:
+        owner = owner.obj
+    if type(owner) is bytes and data_view.strides[0] == 1:
+        with nogil:
+            hit = _scan_dispatch(kind, s, e, p, m, k)
     else:
-        hit = _scan_range(s, e, p, m, k)
+        hit = _scan_dispatch(kind, s, e, p, m, k)
 
     if hit == e:
         return -1

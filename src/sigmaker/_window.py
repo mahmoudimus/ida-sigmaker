@@ -97,17 +97,32 @@ class SigMakerContent:
 
     def _show_about(self):
         W, _, C = self._qt
-        dialog = W.QMessageBox(self._tabs)
+        dialog = W.QDialog(self._tabs)
+        dialog.setObjectName("sigmakerAbout")
         dialog.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.setWindowTitle("About SigMaker")
-        dialog.setTextFormat(C.Qt.TextFormat.RichText)
-        dialog.setText(
-            f"<b>SigMaker {PLUGIN_VERSION}</b><br>"
-            f"By Mahmoud Abdelkader (@{PLUGIN_AUTHOR})"
+        layout = W.QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(16)
+        content = W.QLabel()
+        content.setTextFormat(C.Qt.TextFormat.RichText)
+        content.setTextInteractionFlags(C.Qt.TextInteractionFlag.TextBrowserInteraction)
+        content.setOpenExternalLinks(True)
+        content.setText(
+            f"<h2>SigMaker {PLUGIN_VERSION}</h2>"
+            "By Mahmoud Abdelkader<br>"
+            f'<a href="https://github.com/{PLUGIN_AUTHOR}">@{PLUGIN_AUTHOR}</a>'
+            ' &nbsp;·&nbsp; <a href="https://mahmoudimus.com">mahmoudimus.com</a>'
+            "<h3>Shoutouts</h3>"
+            '<table cellspacing="0" cellpadding="4">'
+            '<tr><th align="left">Tester</th><th align="left">Contribution</th></tr>'
+            '<tr><td><a href="https://github.com/AceSLS">@AceSLS</a>&nbsp;&nbsp;</td>'
+            "<td>Tested the Project workflow across builds</td></tr></table>"
         )
-        dialog.setInformativeText(
-            "Thanks to @AceSLS for testing the Project workflow across builds."
-        )
+        layout.addWidget(content)
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
         dialog.open()
 
     def _label(self, text):

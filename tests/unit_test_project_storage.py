@@ -26,7 +26,7 @@ class ProjectStorageTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.project = sm._SignatureProject(
-            "Atlas", "old.i64", "x86-64", (sm._ProjectEntry("Alpha", "AA BB"),)
+            "Atlas", "old.i64", "x86-64", (sm._ProjectEntry(" Δ::A<int>::~A() ", "AA BB"),)
         )
 
     def test_helper_failure_messages(self):
@@ -109,7 +109,7 @@ class ProjectStorageTests(unittest.TestCase):
         for changes, message in (
             ({"name": " "}, "named project"),
             ({"entries": self.project.entries * 10001}, "at most 10000"),
-            ({"entries": (sm._ProjectEntry("1bad", "AA"),)}, "Invalid name at entry 1"),
+            ({"entries": (sm._ProjectEntry("x\0y", "AA"),)}, "Invalid name at entry 1"),
             (
                 {"entries": (sm._ProjectEntry("A", "AA\n"),)},
                 "Invalid pattern at entry 1",

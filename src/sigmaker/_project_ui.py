@@ -10,7 +10,6 @@ import time
 import idaapi
 
 from . import (
-    _PROJECT_NAME,
     _ProjectChunk,
     _ProjectEntry,
     _ProjectSnapshot,
@@ -28,7 +27,17 @@ from . import (
     _project_segments,
     _save_idb_project,
     _save_json_project,
+    _valid_project_name,
 )
+
+
+def _project_tooltip(text):
+    # Qt detects rich text automatically, including HTML in imported names.
+    if "<" in text:
+        import html
+
+        return f"<qt>{html.escape(text)}</qt>"
+    return text
 
 
 def _project_worker_types(C):
@@ -300,6 +309,8 @@ class _ProjectPage:
         self.filter.currentIndexChanged.connect(self.filter_rows)
         line.addWidget(self.filter)
         line.addStretch()
+        self.name_help = action(line, "Name help…", self.show_name_help)
+        self.name_help.hide()
         self.resolve = action(line, "Resolve all", self.refresh)
         self.tree = W.QTreeWidget()
         self.tree.setRootIsDecorated(False)
@@ -417,6 +428,7 @@ class _ProjectPage:
                 self.filter,
                 self.resolve,
                 self.tree,
+                self.name_help,
                 self.override,
                 self.save,
                 self.export,
@@ -590,7 +602,7 @@ class _ProjectPage:
             )
         source = self.key[1]
         title, message = self.heading(current)
-        self.title.setToolTip(f"{current.source} → {source}" if current else source)
+        self.title.setToolTip(_project_tooltip(f"{current.source} → {source}" if current else source))
         self.title.setText(title)
         self.note.setText(message)
         self.empty.setVisible(empty)
@@ -612,6 +624,7 @@ class _ProjectPage:
         self.filter.setVisible(populated and not self.reviewing)
         self.tree.setVisible(populated)
         self.pattern.setVisible(populated)
+        self.name_help.setVisible(self.rejected_name() is not None)
         self.progress.setVisible(busy)
         self.cancel.setVisible(not home)
         self.cancel.setText("Cancel import" if busy else "Cancel")
@@ -656,7 +669,7 @@ class _ProjectPage:
         fields = [row.entry.name, address, row.current_name, status, row.reason]
         item = W.QTreeWidgetItem(fields)
         for col, text in enumerate(fields):
-            item.setToolTip(col, text)
+            item.setToolTip(col, _project_tooltip(text))
         if review:
             if row.eligible(False):
                 item.setCheckState(0, C.Qt.CheckState.Checked)
@@ -679,6 +692,76 @@ class _ProjectPage:
         index = self.tree.indexOfTopLevelItem(item)
         self.pattern.setText(self.rows[index].entry.pattern if index >= 0 else "")
         self.pattern.setCursorPosition(0)
+        self.name_help.setVisible(self.rejected_name() is not None)
+
+    def rejected_name(self):
+        if self.tree.isHidden() or self.displayed is not self.rows:
+            return None
+        index = self.tree.indexOfTopLevelItem(self.tree.currentItem())
+        if index >= 0 and self.rows[index].reason == "Invalid name":
+            return self.rows[index].entry.name
+        return None
+
+    def show_name_help(self):
+        name = self.rejected_name()
+        if name is None:
+            return
+        W, G, C = self.host._qt
+        dialog = W.QDialog(self.widget)
+        dialog.setObjectName("sigmakerNameHelp")
+        dialog.setWindowTitle("Name help")
+        dialog.setMinimumWidth(60 * dialog.fontMetrics().averageCharWidth())
+        dialog.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = W.QVBoxLayout(dialog)
+
+        def explain(text):
+            label = W.QLabel()
+            label.setTextFormat(C.Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.setText(text)
+            layout.addWidget(label)
+
+        explain("IDA rejected this exact name. SigMaker kept the original in your project.")
+        field = W.QLineEdit(name)
+        field.setReadOnly(True)
+        field.setCursorPosition(0)
+        layout.addWidget(field)
+        check = getattr(idaapi, "is_ident_cp", None)
+        blocked = []
+        if callable(check):
+            try:
+                for char in dict.fromkeys(name):
+                    if not check(ord(char)):
+                        blocked.append(f"{char!r} (U+{ord(char):04X})")
+                        if len(blocked) == 5:
+                            break
+            except (TypeError, ValueError, RuntimeError, OverflowError):
+                check = None
+        if blocked:
+            explain("IDA disallows " + ", ".join(blocked) + ".")
+        else:
+            explain("IDA may reserve the name or limit its length. Character settings may not help.")
+        line = W.QHBoxLayout()
+        if blocked or not callable(check):
+            explain(
+                "Review NameChars and MangleChars in your personal\n"
+                "cfg/ida.cfg file.\nSigMaker never edits this file."
+            )
+            user = getattr(idaapi, "get_user_idadir", lambda: None)()
+            if isinstance(user, str) and os.path.isdir(user):
+                cfg = os.path.join(user, "cfg")
+                folder = C.QUrl.fromLocalFile(cfg if os.path.isdir(cfg) else user)
+                line.addWidget(
+                    self.host._button("Open folder", lambda: G.QDesktopServices.openUrl(folder))
+                )
+            docs = C.QUrl("https://docs.hex-rays.com/core/user-interface/concepts/configuration-files")
+            line.addWidget(
+                self.host._button("Documentation", lambda: G.QDesktopServices.openUrl(docs))
+            )
+        layout.addLayout(line)
+        line.addStretch()
+        line.addWidget(self.host._button("Close", dialog.reject))
+        dialog.open()
 
     def preview(self, project):
         def publish(rows, items):
@@ -710,7 +793,7 @@ class _ProjectPage:
         name, ok = self.host._qt[0].QInputDialog.getText(
             self.widget, "Add to project", "Signature name"
         )
-        if ok and name.strip():
+        if ok:
             if self.job is not None or self.stop is not None:
                 self.host._tabs.setCurrentIndex(2)
                 self.note.setText(
@@ -720,13 +803,11 @@ class _ProjectPage:
             self.host._tabs.setCurrentIndex(2)
             # Opening the tab may have started a scan of the saved project.
             self.abort()
-            self.run(lambda: self.append(name.strip(), pattern))
+            self.run(lambda: self.append(name, pattern))
 
     def append(self, name, pattern):
-        if not _PROJECT_NAME.fullmatch(name):
-            raise ValueError(
-                "Use a name like ParseHeader or Player::Tick."
-            )
+        if not _valid_project_name(name):
+            raise ValueError("Enter a nonblank name of up to 16,384 printable characters.")
         _, build, arch = self.key
         entries = self.project.entries if self.project else ()
         title = self.project.name if self.project else self.short(build)
@@ -739,7 +820,7 @@ class _ProjectPage:
         text, ok = self.host._qt[0].QInputDialog.getMultiLineText(
             self.widget,
             "Named signature table",
-            "One per line, e.g. Player::Tick = 48 8B ? 90",
+            'One per line. Use JSON quotes for complex names, e.g. "Player::operator==" = 48 8B ? 90',
             self.project.table() if self.project else "",
         )
         if ok:
@@ -879,7 +960,7 @@ class _ProjectPage:
             else:
                 item.setFlags(item.flags() & ~flag)
                 item.setData(0, C.Qt.ItemDataRole.CheckStateRole, None)
-            item.setToolTip(4, item.text(4))
+            item.setToolTip(4, _project_tooltip(item.text(4)))
         self.tree.blockSignals(False)
         self.count()
 

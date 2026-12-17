@@ -197,6 +197,22 @@ class EmbedderTests(unittest.TestCase):
             self.assertEqual(format(sig, kind.value), expected)
 
     def check_search(self, sm):
+        parsed = sm.SignatureSearcher.from_many(
+            'Alpha = AA BB\n'
+            r'"模板<T>::operator= \"x\" # // :=" := "CC DD" // comment'
+            '\nEE FF'
+        )
+        self.assertEqual(
+            [(s.name, s.input_signature, s.source_line) for s in parsed],
+            [
+                ("Alpha", "AA BB", 1),
+                ('模板<T>::operator= "x" # // :=', "CC DD", 2),
+                (None, "EE FF", 3),
+            ],
+        )
+        sm.idaapi.is_uname.assert_not_called()
+        sm.idaapi.is_ident_cp.assert_not_called()
+
         hit = sm.Match(0xAB, rva=10, file_offset=11)
         self.assertEqual(
             f"{hit} {hit:ea} {hit:rva} {hit:fileoffset}", "0xab 0xAB 0xA 0xB"

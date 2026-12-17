@@ -1995,6 +1995,27 @@ class TestSignatureSearcherInput(CoveredUnitTest):
 class TestSignatureSearcherFromMany(CoveredUnitTest):
     """Batch construction accepts named and unnamed pasted signature lines."""
 
+    def test_quoted_names_do_not_consume_unnamed_patterns_or_comments(self):
+        text = r'''" # := \" // \\ λ " := "AA BB" // note
+"AA BB" # note
+"name = \u03bb" = CC # note'''
+        searchers = sigmaker.SignatureSearcher.from_many(text)
+        self.assertEqual(
+            [(s.name, s.input_signature, s.source_line) for s in searchers],
+            [
+                (' # := " // \\ λ ', "AA BB", 1),
+                (None, '"AA BB"', 2),
+                ("name = λ", "CC", 3),
+            ],
+        )
+
+    def test_invalid_quoted_name_keeps_the_line_for_error_reporting(self):
+        for line in (r'"bad\q" = AA', '"unclosed := BB', '"A" "B" = CC'):
+            with self.subTest(line=line):
+                (searcher,) = sigmaker.SignatureSearcher.from_many(line)
+                self.assertIsNone(searcher.name)
+                self.assertEqual(searcher.input_signature, line)
+
     def test_parse_named_quoted_and_plain_patterns(self):
         text = """
         print = "48 8B ?? ??"

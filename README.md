@@ -306,10 +306,9 @@ best exact run is very common can be substantially slower without SIMD.
 
 1. On **Create**, choose **Add to project…** to name the edited signature.
    Or open **Project → Named table…** and enter one line per signature,
-   such as `Game::Player::Tick = 48 8B ? 90`. Each part starts with an ASCII
-   letter or underscore and may also contain digits. The full name is limited
-   to 255 characters. Project preserves names on import and checks them against
-   the destination IDB’s naming rules before renaming.
+   such as `Game::Player::Tick = 48 8B ? 90`. In a table, use
+   [double quotes](#input-format) for complex names such as
+   `"Player::~Player" := 48 8B ? 90`. In **Add to project…**, enter the name directly.
 2. **Save to IDB** stores the working project in the open database.
    **Export JSON…** writes a portable copy without updating the IDB.
    Unsaved session changes disappear when you close the database.
@@ -349,7 +348,22 @@ project. A separate Python process opens a temporary copy using IDALib.
 To select an interpreter, set `SIGMAKER_IDALIB_PYTHON` to the absolute path
 of a Python executable with `idapro` installed before launching IDA.
 Use JSON if IDALib is unavailable. Projects support up to 10,000 entries
-and 4 MiB of JSON.
+and 4 MiB of JSON. Project preserves each original name across builds,
+including spaces and punctuation. Names must be nonblank and contain at most
+16,384 printable Unicode characters.
+
+#### When IDA rejects a name
+
+A signature can match uniquely even if the destination IDB rejects its name.
+Select the blocked row and choose **Name help…**. SigMaker keeps the original name and
+excludes that row from renames and exported scripts.
+
+If IDA disallows a character, check `NameChars` and `MangleChars` in your
+[personal configuration](https://hex-rays.com/blog/igors-tip-of-the-week-33-idas-user-directory-idausr).
+IDA loads `$IDAUSR/cfg/ida.cfg` after its installed configuration. You can
+override individual directives there without editing the shipped file.
+SigMaker never changes these settings. Changing the character rules won't
+resolve a reserved name or a conflict with an existing symbol.
 
 ### Signature Configuration
 
@@ -483,9 +497,14 @@ Each non-empty line is one signature:
 
 - **Unnamed pattern:** Write the pattern by itself. The result is labeled with
   its source line.
-- **Named pattern:** Use `name := pattern` or `name = pattern`.
-- **Quoted pattern:** Quotes are accepted only around the right-hand side of a
-  named pattern, as in `update = "E8 ? ? ? ? 48"`.
+- **Named pattern:** Use `name := pattern` or `name = pattern`. Simple
+  identifiers and qualified names like `Player::Tick` can be unquoted.
+- **Quoted name:** Use a JSON string with either separator, for example
+  `"std::vector<int>::operator=" = 48 89 C7` or `"runtime.(*Func).FileLine" := E8 ? ? ? ?`.
+  Escape a literal double quote as `\"` and a backslash as `\\`.
+  Inside the quotes, `=`, `:=`, `#` and `//` are part of the name.
+- **Quoted pattern:** The right-hand side may also be quoted, as in
+  `update = "E8 ? ? ? ? 48"`.
 - **Comments:** `#` and `//` comments are ignored outside quoted strings.
   Markdown fence lines are also skipped, which makes snippets from issues and
   notes safe to paste.

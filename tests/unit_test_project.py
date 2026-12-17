@@ -89,14 +89,39 @@ class ProjectTests(unittest.TestCase):
         sm._apply_project_renames(project, rows, [0], False)
         self.api.set_name.assert_called_once_with(10, name, self.api.SN_CHECK | self.api.SN_NOWARN)
 
-    def test_qualified_name_limits(self):
-        name = "A::" + "b" * 252
+    def test_portable_name_limits(self):
+        name = "A" * 16384
         project = sm._SignatureProject.from_table(f"{name} = AA")
         self.assertEqual(project.entries[0].name, name)
-        for invalid in (name + "c", "::A", "A::", "A:::B", "A::::B", "A::2B"):
+        for invalid in (name + "c", "", "  ", "\0", "\n", "\t", "\ud800", 1, None):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 entry = sm._ProjectEntry(invalid, "AA")
                 sm.dataclasses.replace(project, entries=(entry,)).to_bytes()
+
+    def test_portable_names_roundtrip_without_rename_checks(self):
+        names = [
+            " std::vector<int, Foo>::~vector() ",
+            "crate::run::{{closure}}",
+            "example.org/pkg.(*T).Run",
+            'λ::operator=("//", "#", "\\")',
+            "1bad",
+        ]
+        text = "\n".join(f"{json.dumps(n, ensure_ascii=False)} = AA BB" for n in names)
+        project = sm._SignatureProject.from_table(text)
+        self.assertEqual([entry.name for entry in project.entries], names)
+        self.assertEqual(sm._SignatureProject.from_bytes(project.to_bytes()).table(), text)
+        self.api.is_uname.assert_not_called()
+
+    def test_script_preserves_quoted_name_as_data(self):
+        name = """A'"); raise AssertionError() # \\"""
+        project = sm._SignatureProject.from_table(f"{json.dumps(name)} := AA BB")
+        rows = sm._resolve_project(project)
+        self.api.is_uname.assert_called_once_with(name)
+        script = sm._project_script(project, rows, [0], False)
+        self.api.bin_search.side_effect = [(10, 0), (-1, 0)]
+        with patch.dict(sys.modules, idaapi=self.api):
+            exec(script, {})
+        self.api.set_name.assert_called_once_with(10, name, self.api.SN_CHECK | self.api.SN_NOWARN)
 
     def test_reject_bad_table(self):
         for text in ("", "AA BB", "X = ? ?", "X = garbage", "x-y = AA", "X = AA\nBB"):
@@ -163,7 +188,8 @@ class ProjectTests(unittest.TestCase):
         for row in sm._resolve_project(project):
             self.assertEqual(row.reason, "Invalid name")
             self.assertFalse(row.eligible(True))
-        self.api.is_uname.assert_called_once_with("Beta")
+        self.api.is_uname.assert_any_call("bad-name")
+        self.api.is_uname.assert_any_call("Beta")
 
     def test_ida_rejection_reports_partial_rename(self):
         rows = sm._resolve_project(self.project)

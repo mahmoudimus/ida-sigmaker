@@ -1,8 +1,10 @@
 """Offscreen Project interaction checks with a simulated IDA database."""
 
+import tempfile
 import threading
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -110,12 +112,74 @@ class ProjectTests(unittest.TestCase):
     def test_project_guidance_follows_the_workflow(self):
         page = self.page
         self.assertIn("Add to project", page.empty.text())
-        with self.assertRaisesRegex(ValueError, "Player::Tick"):
-            page.append("bad-name", "AA BB")
+        with self.assertRaisesRegex(ValueError, "name"):
+            page.append("  ", "AA BB")
         self.resolve()
         page.review.click()
         self.finish()
         self.assertIn("Apply", page.note.text())
+
+    def test_name_help_tracks_selection_and_never_interprets_markup(self):
+        W, G, C = self.ui._qt
+        page, api = self.page, self.sm.idaapi
+        name = '<img src="file:///x">::Tick'
+        project = self.sm._SignatureProject(
+            "Test", "old", "x64",
+            (self.sm._ProjectEntry(name, "AA BB"), self.project.entries[1]),
+        )
+        with patch.object(api, "is_uname", side_effect=lambda s: s != name):
+            self.resolve(project)
+        self.assertTrue(page.name_help.isVisible())
+        self.assertNotIn("<img", page.tree.topLevelItem(0).toolTip(0))
+        with tempfile.TemporaryDirectory() as root, patch.object(
+            api, "get_user_idadir", return_value=root
+        ), patch.object(G.QDesktopServices, "openUrl", return_value=True) as launch:
+            for have_cfg in (False, True):
+                target = Path(root)
+                if have_cfg:
+                    target = target / "cfg"
+                    target.mkdir()
+                with patch.object(api, "is_ident_cp", side_effect=lambda cp: cp != ord(":")):
+                    page.name_help.click()
+                box = W.QApplication.activeModalWidget()
+                self.assertEqual(box.findChild(W.QLineEdit).text(), name)
+                labels = box.findChildren(W.QLabel)
+                self.assertTrue(all(label.textFormat() == C.Qt.TextFormat.PlainText for label in labels))
+                text = " ".join(label.text() for label in labels)
+                self.assertIn("ida.cfg", text)
+                self.assertIn("IDA disallows ':' (U+003A).", text)
+                self.assertIn("SigMaker never edits this file.", text)
+                buttons = {b.text(): b for b in box.findChildren(W.QPushButton)}
+                buttons["Open folder"].click()
+                self.assertEqual(Path(launch.call_args.args[0].toLocalFile()), target)
+                buttons["Documentation"].click()
+                self.assertTrue(launch.call_args.args[0].toString().startswith("https://docs.hex-rays.com/"))
+                self.assertFalse((target / "ida.cfg").exists())
+                box.reject()
+        with patch.object(api, "is_ident_cp", None):
+            page.name_help.click()
+            box = W.QApplication.activeModalWidget()
+            self.assertFalse(any("U+" in label.text() for label in box.findChildren(W.QLabel)))
+            box.reject()
+        page.tree.setCurrentItem(page.tree.topLevelItem(1))
+        self.assertFalse(page.name_help.isVisible())
+        page.tree.setCurrentItem(page.tree.topLevelItem(0))
+        self.assertTrue(page.name_help.isVisible())
+        self.resolve()
+        self.assertFalse(page.name_help.isVisible())
+
+    def test_reserved_name_help_does_not_suggest_configuration_changes(self):
+        W = self.ui._qt[0]
+        with patch.object(self.sm.idaapi, "is_uname", return_value=False):
+            self.resolve()
+        with patch.object(self.sm.idaapi, "is_ident_cp", return_value=True):
+            self.page.name_help.click()
+        box = W.QApplication.activeModalWidget()
+        text = " ".join(label.text() for label in box.findChildren(W.QLabel))
+        box.reject()
+        self.assertIn("reserve", text)
+        self.assertNotIn("ida.cfg", text)
+        self.assertGreaterEqual(box.minimumWidth(), 60 * box.fontMetrics().averageCharWidth())
 
     def test_footer_tracks_pattern_edges_through_import_and_review(self):
         page = self.page
@@ -649,7 +713,8 @@ class ProjectTests(unittest.TestCase):
                 self.assertIsNone(page.project)
                 self.assertFalse(page.timer.isActive())
 
-    def test_add_uses_edited_ida_mask(self):
+    def test_add_preserves_original_name_and_edited_ida_mask(self):
+        name = "  Game::Box<猫>::operator==  "
         sm = self.sm
         signature = sm.Signature(sm.SignatureByte(n, False) for n in range(4))
         self.ui.show_signature_result(
@@ -658,12 +723,18 @@ class ProjectTests(unittest.TestCase):
         editor = self.ui._editor
         editor.cells[1].click()
         with patch.object(
-            self.ui._qt[0].QInputDialog, "getText", return_value=("edited", True)
+            self.ui._qt[0].QInputDialog, "getText", return_value=(name, True)
         ):
             editor.add.click()
             self.finish()
         (entry,) = self.page.project.entries
-        self.assertEqual(entry.name, "edited")
+        self.assertEqual(entry.name, name)
+        with patch.object(
+            self.ui._qt[0].QInputDialog, "getMultiLineText", return_value=("", False)
+        ) as edit:
+            self.page.edit_table()
+        self.assertIn('"', edit.call_args.args[2])
+        self.assertIn(f'"{name}"', edit.call_args.args[3])
         self.assertEqual(entry.pattern, format(editor._signature, "ida"))
         self.assertIn("?", entry.pattern)
         self.save.assert_not_called()

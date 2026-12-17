@@ -4400,9 +4400,7 @@ class SignatureSearcher:
     source_line: int = dataclasses.field(default=0, kw_only=True)
 
     _FENCE_RE: typing.ClassVar[re.Pattern[str]] = re.compile(r"^```")
-    _NAMED_PATTERN_RE: typing.ClassVar[re.Pattern[str]] = re.compile(
-        rf"^({_QUALIFIED_NAME})\s*(?::=|=)\s*(.+)$"
-    )
+    _ASSIGNMENT_RE: typing.ClassVar[re.Pattern[str]] = re.compile(r"\s*:?=\s*")
 
     @classmethod
     def from_signature(
@@ -4445,13 +4443,24 @@ class SignatureSearcher:
         if not line or cls._FENCE_RE.match(line):
             return None
 
-        named_pattern = cls._NAMED_PATTERN_RE.match(line)
-        if named_pattern:
-            pattern = cls._strip_optional_quotes(named_pattern.group(2).strip())
+        if line.startswith('"'):
+            try:
+                name, end = json.JSONDecoder().raw_decode(line)
+            except json.JSONDecodeError:
+                # Preserve legacy quoted byte strings and per-line parse errors.
+                return cls.from_signature(line, source_line=source_line)
+        elif match := re.match(_QUALIFIED_NAME, line):
+            name, end = match.group(), match.end()
+        else:
+            return cls.from_signature(line, source_line=source_line)
+
+        assignment = cls._ASSIGNMENT_RE.match(line, end)
+        if assignment:
+            pattern = cls._strip_optional_quotes(line[assignment.end():])
             if pattern:
                 return cls.from_signature(
                     pattern,
-                    name=named_pattern.group(1),
+                    name=name,
                     source_line=source_line,
                 )
 
@@ -4968,8 +4977,16 @@ class BatchSignatureSearcher:
 
 
 _PROJECT_MAX_BYTES = 4 * 1024 * 1024
-# Keep portable names independent of the destination IDB's rename rules.
-_PROJECT_NAME = re.compile(r"(?=.{1,255}\Z)" + _QUALIFIED_NAME, re.ASCII)
+
+
+def _valid_project_name(name: object) -> bool:
+    """Portable storage rules only. The destination IDB decides rename eligibility."""
+    return (
+        isinstance(name, str)
+        and len(name) <= 16384
+        and name.isprintable()
+        and bool(name.strip())
+    )
 
 
 def _project_context() -> tuple[str, str]:
@@ -5009,9 +5026,7 @@ class _SignatureProject:
         if not self.name.strip() or len(self.entries) > 10000:
             raise ValueError("Expected a named project with at most 10000 entries")
         for i, entry in enumerate(self.entries, 1):
-            if not isinstance(entry.name, str) or not _PROJECT_NAME.fullmatch(
-                entry.name
-            ):
+            if not _valid_project_name(entry.name):
                 raise ValueError(f"Invalid name at entry {i}")
             pattern = entry.pattern
             if (
@@ -5081,7 +5096,13 @@ class _SignatureProject:
 
     def table(self) -> str:
         self._validate()
-        return "\n".join(f"{e.name} = {e.pattern}" for e in self.entries)
+        lines = []
+        for entry in self.entries:
+            name = entry.name
+            if not re.fullmatch(_QUALIFIED_NAME, name, re.ASCII):
+                name = json.dumps(name, ensure_ascii=False)
+            lines.append(f"{name} = {entry.pattern}")
+        return "\n".join(lines)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -5378,9 +5399,7 @@ def _classify_project(
                 or idaapi.is_tail(flags)
             ):
                 reason = "Invalid target"
-            elif not _PROJECT_NAME.fullmatch(entry.name) or not idaapi.is_uname(
-                entry.name
-            ):
+            elif not idaapi.is_uname(entry.name):
                 reason = "Invalid name"
             elif current == entry.name:
                 reason = "Already named"

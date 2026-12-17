@@ -615,6 +615,8 @@ class _ProjectPage:
         self.accept.setVisible(self.incoming is not None)
         for button in (self.script, self.apply, self.override):
             button.setVisible(self.reviewing)
+        # Reflow the footer after swapping actions, before the first frame.
+        self.widget.layout().activate()
 
     def render_rows(self, items):
         self.displayed = self.rows

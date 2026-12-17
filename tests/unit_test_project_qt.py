@@ -107,6 +107,28 @@ class ProjectTests(unittest.TestCase):
         self.assertIs(self.page.project, project or self.project, self.page.note.text())
         return [row.matches for row in self.page.rows]
 
+    def test_footer_tracks_pattern_edges_through_import_and_review(self):
+        page = self.page
+
+        def check_edges(left, right):
+            self.dialog.grab()
+            self.assertTrue(left.isVisible() and right.isVisible())
+            self.assertEqual(left.geometry().left(), page.pattern.geometry().left())
+            self.assertEqual(right.geometry().right(), page.pattern.geometry().right())
+
+        self.dialog.resize(720, 440)
+        page.preview(self.project)
+        self.finish()
+        check_edges(page.cancel, page.accept)
+        page.accept.click()
+        check_edges(page.save, page.review)
+        page.review.click()
+        self.finish()
+        check_edges(page.cancel, page.apply)
+        self.dialog.resize(960, 500)
+        page.cancel.click()
+        check_edges(page.save, page.review)
+
     def test_warm_snapshot_recomputes_overlap_and_names(self):
         sm = self.sm
         self.assertIsNone(self.page.cache.snapshot)

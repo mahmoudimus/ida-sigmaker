@@ -32,8 +32,12 @@ import weakref
 
 import idaapi
 
+_ENGINE_ONLY = True
+# BEGIN PLUGIN ONLY
+_ENGINE_ONLY = False
 _IDA_IS_IDAQ = getattr(idaapi, "is_idaq", None)
 _IDA_WARNING = getattr(idaapi, "warning", None)
+# END PLUGIN ONLY
 
 __author__ = "mahmoudimus"
 __version__ = "1.17.2"
@@ -305,6 +309,7 @@ class _Speedups:
         if speedups.diagnostic is not None:
             LOGGER.warning("%s", speedups.remediation_message())
 
+    # BEGIN PLUGIN ONLY
     @classmethod
     def show_remediation(cls) -> bool:
         """Show one GUI-only update prompt for an incompatible extension."""
@@ -325,6 +330,7 @@ class _Speedups:
             return False
         _SPEEDUPS_CTX.set(dataclasses.replace(speedups, notice_shown=True))
         return True
+    # END PLUGIN ONLY
 
 
 _DEFAULT_SPEEDUPS = _Speedups()
@@ -334,6 +340,7 @@ _DEFAULT_SPEEDUPS = _Speedups()
 
 
 SIMD_SPEEDUP_AVAILABLE = False
+# BEGIN PLUGIN ONLY
 with contextlib.suppress(ImportError):
     from sigmaker._speedups import simd_scan
 
@@ -342,26 +349,17 @@ with contextlib.suppress(ImportError):
     _Speedups.configure(simd_scan)
 
 
-def _load_speedups_sibling() -> bool:
-    """Load the compiled _speedups extension that sits next to this file.
-
-    The package-level `from sigmaker._speedups import simd_scan` above
-    resolves to whatever `sigmaker` is first on sys.path. In a dev or
-    symlink layout (e.g. IDA loading this file from a source tree while a
-    pip-installed `sigmaker` namespace package without a matching compiled
-    extension shadows it), that import yields nothing. When this file lives
-    in a real package directory with a sibling `_speedups/`, load the
-    extension by path instead. Returns True on success.
-
-    No-ops for the shipped single-file `sigmaker.py`, which has no sibling
-    `_speedups/` directory and relies on the pip-installed extension.
-    """
+# END PLUGIN ONLY
+def _load_speedups_sibling(root: pathlib.Path | None = None) -> bool:
+    """Load a native extension directly, without executing a package initializer."""
     global simd_scan, _SimdSignature, _simd_scan_bytes
 
     import importlib.machinery
     import importlib.util
 
-    speedups_dir = pathlib.Path(__file__).resolve().parent / "_speedups"
+    if root is None:
+        root = pathlib.Path(__file__).resolve().parent
+    speedups_dir = root / "_speedups"
     if not speedups_dir.is_dir():
         return False
     for suffix in importlib.machinery.EXTENSION_SUFFIXES:
@@ -378,15 +376,29 @@ def _load_speedups_sibling() -> bool:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         simd_scan = module
-        _SimdSignature = simd_scan.Signature
-        _simd_scan_bytes = simd_scan.scan_bytes
-        return _Speedups.configure(simd_scan)
+        _SimdSignature = module.Signature
+        _simd_scan_bytes = module.scan_bytes
+        return _Speedups.configure(module)
     return False
+
+
+def _load_installed_speedups() -> None:
+    """Find the wheel without importing its GUI plugin in an embedded host."""
+    import importlib.util
+
+    spec = importlib.util.find_spec("sigmaker")
+    if spec is not None:
+        for root in spec.submodule_search_locations or ():
+            if _load_speedups_sibling(pathlib.Path(root)):
+                break
 
 
 if not _Speedups.current().available:
     with contextlib.suppress(Exception):
         _load_speedups_sibling()
+if _ENGINE_ONLY and not _Speedups.current().available:
+    with contextlib.suppress(Exception):
+        _load_installed_speedups()
 
 SIMD_SPEEDUP_AVAILABLE = _Speedups.current().available
 
@@ -438,6 +450,7 @@ LOGGER = configure_logging()
 # Set to True to enable verbose debug logging for progress reporter initialization
 DEBUGGING_MODE = False
 
+# BEGIN PLUGIN ONLY
 _IDA_USER_CANCELLED = getattr(idaapi, "user_cancelled", None)
 
 
@@ -451,19 +464,36 @@ def _is_graphical_ida() -> bool:
         return False
 
 
+# END PLUGIN ONLY
 _Speedups.log_remediation()
 
 
 def idaapi_user_canceled() -> bool:
     """Poll IDA cancellation when its UI API is available."""
+    if _ENGINE_ONLY:
+        cancel = UIServices.current().cancel_requested
+        return cancel is not idaapi_user_canceled and cancel()
+    # BEGIN PLUGIN ONLY
     if not callable(_IDA_USER_CANCELLED):
         return False
     try:
         return bool(_IDA_USER_CANCELLED())
     except Exception:
         return False
+    # END PLUGIN ONLY
 
 
+def _confirm_longer_signature(length: int) -> bool:
+    if _ENGINE_ONLY:
+        return False
+    # BEGIN PLUGIN ONLY
+    return idaapi.ask_yn(
+        idaapi.ASKBTN_NO, f"Signature is already {length} bytes. Continue?"
+    ) == idaapi.ASKBTN_YES
+    # END PLUGIN ONLY
+
+
+# BEGIN PLUGIN ONLY
 def _load_qmessage_box_cls():
     """Load QMessageBox class compatible with IDA's Qt version.
 
@@ -480,6 +510,7 @@ def _load_qmessage_box_cls():
         return None
 
 
+# END PLUGIN ONLY
 class UserCanceledError(Exception):
     """Exception raised when user cancels a long-running operation."""
 
@@ -514,6 +545,7 @@ class ProgressReporter(typing.Protocol):
         ...
 
 
+# BEGIN PLUGIN ONLY
 @dataclasses.dataclass
 class ExponentialBackoffTimer:
     """Manages exponential backoff timing for periodic prompts.
@@ -711,6 +743,7 @@ class CheckContinuePrompt:
         return self.enable_prompt
 
 
+# END PLUGIN ONLY
 class Unexpected(Exception):
     """Exception type used throughout the module to indicate unexpected errors."""
 
@@ -1109,6 +1142,7 @@ class SignatureType(enum.Enum):
         return list(cls.__members__.values())[index]
 
 
+# BEGIN PLUGIN ONLY
 class Action(enum.IntEnum):
     """SigMaker verbs, kept as a stable enum for library consumers.
 
@@ -1313,6 +1347,7 @@ def settings_summary(settings: SigMakerSettings) -> str:
     return ", ".join(parts)
 
 
+# END PLUGIN ONLY
 _FORMAT_LABELS: typing.Dict[SignatureType, str] = {
     SignatureType.IDA: "IDA",
     SignatureType.x64Dbg: "x64Dbg",
@@ -1826,7 +1861,7 @@ class GeneratedSignature:
     def display(self, cfg: SigMakerConfig) -> None:
         """Display the signature result to the user.
 
-        UNIQUE: prints the formatted signature and copies to the clipboard.
+        UNIQUE: prints the formatted signature. The plugin also copies it.
         PARTIAL_ON_CANCEL: prints the partial with its match count; does NOT
         touch the clipboard so an accidental cancel cannot clobber the
         user's clipboard contents.
@@ -1861,8 +1896,10 @@ class GeneratedSignature:
         else:
             idaapi.msg(f"Signature: {fmted}\n")
 
+        # BEGIN PLUGIN ONLY
         if not Clipboard.set_text(fmted):
             idaapi.msg("Failed to copy to clipboard!")
+        # END PLUGIN ONLY
 
     def _wildcard_count(self) -> int:
         """Number of wildcard bytes in this signature."""
@@ -1901,8 +1938,10 @@ class XrefGeneratedSignature:
                 f"XREF Signature #{i} @ {address}"
                 f"{_func_name_suffix(int(address))}: {fmted}\n"
             )
+            # BEGIN PLUGIN ONLY
             if i == 1:
                 Clipboard.set_text(fmted)
+            # END PLUGIN ONLY
 
 
 class SigText:
@@ -2571,14 +2610,7 @@ class UniqueSignatureGenerator:
 
                 # Check length constraint
                 if bytes_since_last_check > cfg.max_single_signature_length:
-                    if (
-                        not cfg.ask_longer_signature
-                        or idaapi.ask_yn(
-                            idaapi.ASKBTN_NO,
-                            f"Signature is already {len(sig)} bytes. Continue?",
-                        )
-                        != idaapi.ASKBTN_YES
-                    ):
+                    if not cfg.ask_longer_signature or not _confirm_longer_signature(len(sig)):
                         raise Unexpected("Signature not unique within length constraints")
                     bytes_since_last_check = 0  # Reset counter after user confirmation
 
@@ -3100,7 +3132,7 @@ class MinimalFunctionSignatureGenerator:
             tuple["array.array", "array.array"]
         ] = None
         if use_speedups:
-            with ProgressDialog("Please stand by, copying segments..."):
+            with _progress_dialog("Please stand by, copying segments..."):
                 buf = InMemoryBuffer.load(
                     mode=InMemoryBuffer.LoadMode.SEGMENTS,
                     scope_ea=int(pfn.start_ea) if cfg.scope_to_segment else None,
@@ -3543,6 +3575,7 @@ class SignatureMaker:
         if start_ea == idaapi.BADADDR:
             raise Unexpected("Invalid start address")
 
+        # BEGIN PLUGIN ONLY
         # Create progress reporter based on config if not provided
         if not progress_reporter:
             progress_reporter = CheckContinuePrompt(
@@ -3561,6 +3594,7 @@ class SignatureMaker:
                     cfg.enable_continue_prompt,
                 )
 
+        # END PLUGIN ONLY
         if end is None:
             # Create unique signature generator via factory method
             generator = self._create_generator(
@@ -4964,6 +4998,7 @@ class BatchSignatureSearcher:
         )
 
 
+# BEGIN PLUGIN ONLY
 _PROJECT_MAX_BYTES = 4 * 1024 * 1024
 _PROJECT_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,254}")
 
@@ -5514,6 +5549,7 @@ print(f"Renamed {{len(plan)}} entries")
 """
 
 
+# END PLUGIN ONLY
 # ---------------------------------------------------------------------------
 # Cross-build signatures (issue #100)
 #
@@ -6061,6 +6097,7 @@ def _is_local_branch(insn, function_start: int) -> bool:
     return False
 
 
+# BEGIN PLUGIN ONLY
 _PROJECT_NODE = "$ SigMaker.Project"
 _PROJECT_TIMEOUT = 120.0
 
@@ -6270,6 +6307,7 @@ def _import_idb_project(
         return _load_json_project(output)
 
 
+# END PLUGIN ONLY
 class Profiler:
     """Central holder for the optional cProfile session behind the Start/Stop
     Profiling actions.
@@ -6398,6 +6436,20 @@ def stop_profiling(
     return _PROFILER.stop(output_path=output_path, top_n=top_n, sort_by=sort_by)
 
 
+@contextlib.contextmanager
+def _progress_dialog(message: str):
+    if _ENGINE_ONLY:
+        services = UIServices.current()
+        with services.progress(message):
+            yield types.SimpleNamespace(replace_message=services.replace_progress_message)
+        return
+    # BEGIN PLUGIN ONLY
+    with ProgressDialog(message) as dialog:
+        yield dialog
+    # END PLUGIN ONLY
+
+
+# BEGIN PLUGIN ONLY
 class ProgressDialog:
     """Context manager wrapping IDA wait boxes.
 
@@ -6471,6 +6523,7 @@ def _select_default_ui_services() -> UIServices:
 _DEFAULT_UI_SERVICES = _select_default_ui_services()
 
 
+# END PLUGIN ONLY
 @dataclasses.dataclass(slots=True)
 class ProgressBox:
     """Wait-box-backed iteration progress reporter.
@@ -6495,12 +6548,7 @@ class ProgressBox:
     ] = None
     throttle_seconds: float = 1.0
     clock: typing.Callable[[], float] = dataclasses.field(default=time.monotonic)
-    # default_factory (not default=ProgressDialog) so tests that monkey-patch
-    # sigmaker.ProgressDialog after class definition are honored: the lambda
-    # re-resolves the name from module scope at each ProgressBox() construction.
-    dialog_factory: typing.Callable[[str], typing.Any] = dataclasses.field(
-        default_factory=lambda: ProgressDialog
-    )
+    dialog_factory: typing.Callable[[str], typing.Any] = _progress_dialog
 
     def __post_init__(self):
         if self.total is None and self.iterable is not None:
@@ -6623,6 +6671,7 @@ class _FunctionSigProgress:
         )
 
 
+# END ENGINE
 @dataclasses.dataclass(slots=True, frozen=True)
 class _PseudocodeView:
     """A decompiler widget together with the cfunc it is displaying.

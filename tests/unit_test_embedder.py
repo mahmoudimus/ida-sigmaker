@@ -1,36 +1,44 @@
 """Run the standalone plugin and an engine-only copy in isolated host modules."""
 
+import ast
 import builtins
 import contextlib
 import dataclasses
 import functools
+import importlib.machinery
 import inspect
 import os
 from pathlib import Path
+import symtable
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tools.build_standalone import build_standalone
+from tools.build_standalone import build_engine, build_standalone
 
 
 @functools.cache
-def standalone_source():
+def artifact_source(engine=False):
     """CI exercises the file it publishes. Local runs build from the checkout."""
-    artifact = os.environ.get("SIGMAKER_STANDALONE")
-    return Path(artifact).read_text(encoding="utf-8") if artifact else build_standalone()
+    artifact = os.environ.get("SIGMAKER_ENGINE" if engine else "SIGMAKER_STANDALONE")
+    if artifact:
+        return Path(artifact).read_bytes().decode("utf-8")
+    return build_engine() if engine else build_standalone()
 
 
 @contextlib.contextmanager
-def embedded(*, stripped=False, probe=False):
-    source = standalone_source()
-    if stripped:
+def embedded(kind="plugin", *, probe=False, speedups_root=None):
+    source = artifact_source(kind == "engine")
+    if kind == "stripped":
         source, marker, _ = source.partition("class Profiler:")
         assert marker, "Update the engine-only boundary"
     module = types.ModuleType("embedded_sigmaker")
     module.__file__ = str(Path(__file__).with_name("embedded_sigmaker.py"))
     api = MagicMock(Form=object, plugin_t=object, UI_Hooks=object, BADADDR=-1)
+    if kind == "engine":
+        del api.Form, api.plugin_t, api.UI_Hooks
     if probe is None:
         del api.is_idaq
         del api.warning
@@ -62,6 +70,11 @@ def embedded(*, stripped=False, probe=False):
     module.__builtins__ = dict(vars(builtins), __import__=record)
     with contextlib.ExitStack() as stack:
         stack.enter_context(patch.dict(sys.modules, modules))
+        if kind == "engine":
+            spec = None
+            if speedups_root:
+                spec = types.SimpleNamespace(submodule_search_locations=[speedups_root])
+            stack.enter_context(patch("importlib.util.find_spec", return_value=spec))
         effects = [
             stack.enter_context(patch(target))
             for target in (
@@ -119,6 +132,127 @@ def embedded(*, stripped=False, probe=False):
 
 
 class EmbedderTests(unittest.TestCase):
+    def test_artifacts_are_reproducible(self):
+        for engine, build in ((False, build_standalone), (True, build_engine)):
+            with self.subTest(build=build.__name__):
+                self.assertEqual(artifact_source(engine), build())
+
+    def test_engine_boundary(self):
+        source = artifact_source(True)
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                names = [node.module]
+            else:
+                continue
+            for name in names:
+                self.assertIn(name.split(".")[0], sys.stdlib_module_names | {"idaapi"})
+
+        # Catch dependencies left behind in rarely exercised function bodies.
+        tables = [symtable.symtable(source, "sigmaker_engine.py", "exec")]
+        references = set()
+        while tables:
+            table = tables.pop()
+            tables.extend(table.get_children())
+            references.update(
+                sym.get_name() for sym in table.get_symbols()
+                if sym.is_referenced() and sym.is_global()
+            )
+        with embedded("engine", probe=True) as sm:
+            self.assertFalse(references - vars(sm).keys() - vars(builtins).keys())
+            self.assertFalse([name for name in vars(sm) if "project" in name.lower()])
+            for name in ("Clipboard", "ProgressDialog", "RegistrySettingsStore", "PLUGIN_ENTRY"):
+                self.assertFalse(hasattr(sm, name), name)
+            self.assertEqual(sm.UIServices.current(), sm.UIServices())
+            with sm.UIServices.current().progress("search"):
+                self.assertFalse(sm.UIServices.current().cancel_requested())
+
+    def test_public_api(self):
+        required = set("""Signature SignatureByte SignatureType Match SigMakerConfig
+            GenerationPolicy GenerationStatus WildcardPolicy OperandProcessor
+            InstructionProcessor SignatureMaker GeneratedSignature XrefGeneratedSignature
+            XrefFinder SignatureParser SignatureSearcher SearchResults SigText
+            SignatureFormatter IdaFormatter X64DbgFormatter MaskedBytesFormatter
+            ByteArrayBitmaskFormatter ProgressReporter Unexpected UserCanceledError
+            SIMD_SPEEDUP_AVAILABLE UIServices CrossBuildVerdict CrossBuildSlot
+            CrossBuildMerge CrossBuildText CrossBuildSignature CrossBuildSignatureMaker
+            BatchSignatureSearcher start_profiling stop_profiling""".split())
+        with embedded("engine") as engine:
+            self.assertFalse(required - set(engine.__all__))
+            with embedded() as plugin:
+                for name in engine.__all__:
+                    with self.subTest(name=name):
+                        value = getattr(engine, name)
+                        other = getattr(plugin, name)
+                        if inspect.isfunction(value):
+                            self.assertEqual(inspect.signature(value), inspect.signature(other))
+
+    def test_engine_walker_cancellation(self):
+        with embedded("engine", probe=True) as sm:
+            sm.idaapi.user_cancelled.return_value = True
+            sm.idaapi.decode_insn.return_value = 1
+            walker = sm.InstructionWalker(4, 6)
+            self.assertEqual(next(walker)[0], 4)
+            with sm.UIServices.use(sm.UIServices(cancel_requested=lambda: True)):
+                with self.assertRaises(sm.UserCanceledError):
+                    next(walker)
+            sm.idaapi.decode_insn.assert_called_once()
+            sm.idaapi.user_cancelled.assert_not_called()
+
+    def test_engine_minimal_host(self):
+        api = types.ModuleType("idaapi")
+        api.BADADDR = -1
+        api.insn_t = object
+        operands = "void reg mem phrase displ imm far near".split()
+        operands.extend(f"idpspec{i}" for i in range(6))
+        for value, name in enumerate(operands):
+            setattr(api, "o_" + name, value)
+        module = types.ModuleType("minimal_engine")
+        module.__file__ = __file__
+        with patch.dict(sys.modules, {"idaapi": api, module.__name__: module}), patch(
+            "importlib.util.find_spec", return_value=None
+        ):
+            exec(artifact_source(True), vars(module))
+            self.assertEqual(module.UIServices.current(), module.UIServices())
+
+    def test_engine_speedups(self):
+        native = MagicMock(spec=[
+            "Signature", "scan_bytes", "build_byte_index", "seed_offsets",
+            "refine_offsets", "filter_offsets_by_search_ranges",
+        ])
+        native.Signature.return_value.size_bytes = 2
+        native.scan_bytes.side_effect = lambda data, sig: bytes(data).find(b"\xab\xcd")
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "_speedups"
+            directory.mkdir()
+            (directory / ("simd_scan" + importlib.machinery.EXTENSION_SUFFIXES[0])).touch()
+            loader = MagicMock()
+            loader.create_module.return_value = native
+            spec = importlib.machinery.ModuleSpec("simd_scan", loader)
+            with patch(
+                "importlib.util.spec_from_file_location", return_value=spec
+            ), embedded("engine", speedups_root=root) as sm:
+                self.assertTrue(sm.SIMD_SPEEDUP_AVAILABLE)
+                native.scan_bytes.reset_mock()
+                buf = sm.InMemoryBuffer(Path("unused"))
+                buf._buffer.extend(b"\x00\xab\xcd")
+                hits = sm.SignatureSearcher.find_all("AB CD", buf=buf)
+                self.assertEqual(hits, [sm.Match(1)])
+                native.scan_bytes.assert_called_once()
+
+    def test_engine_profiling(self):
+        with embedded("engine") as sm:
+            self.assertIsNone(sm.stop_profiling())
+        # Only explicit profiling may write files.
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "test.prof")
+            sm.start_profiling()
+            self.assertEqual(sm.stop_profiling(path), path)
+            self.assertTrue(Path(path).stat().st_size)
+            self.assertIn("stop_profiling", Path(path + ".txt").read_text())
+
     def test_host_services(self):
         for probe in (None, False, RuntimeError("host unavailable"), True):
             with self.subTest(probe=probe), embedded(probe=probe) as sm:
@@ -138,13 +272,16 @@ class EmbedderTests(unittest.TestCase):
                 self.assertIs(ui.current(), default)
 
     def test_engine(self):
-        for stripped in (False, True):
-            with self.subTest(stripped=stripped), embedded(stripped=stripped) as sm:
-                self.assertEqual(hasattr(sm, "PLUGIN_ENTRY"), not stripped)
+        for kind in ("plugin", "stripped", "engine"):
+            with self.subTest(kind=kind), embedded(kind) as sm:
+                self.assertEqual(hasattr(sm, "PLUGIN_ENTRY"), kind == "plugin")
                 self.assertFalse(sm.SIMD_SPEEDUP_AVAILABLE)
                 self.check_config(sm)
-                self.check_signatures(sm)
+                self.check_signatures(sm, kind)
                 self.check_search(sm)
+                builds = sm.CrossBuildText.parse("C0035FD6\n---\nC0035FD6")
+                merged = sm.CrossBuildMerge.aarch64(builds[0], builds[1:])
+                self.assertEqual(format(merged.signature(), "ida"), "C0 03 5F D6")
 
     def check_config(self, sm):
         expected = """output_format wildcard_operands continue_outside_of_function
@@ -161,7 +298,7 @@ class EmbedderTests(unittest.TestCase):
             (False, True, 5, 100, 250, -1, False, False, False, False),
         )
 
-    def check_signatures(self, sm):
+    def check_signatures(self, sm, kind):
         maker = sm.SignatureMaker()
         cfg = sm.SigMakerConfig.quick_defaults()
         params = inspect.signature(maker.make_signature).parameters
@@ -180,6 +317,9 @@ class EmbedderTests(unittest.TestCase):
             (None, sm.GenerationStatus.UNIQUE, None),
         )
         self.assertEqual(format(result.signature, "ida"), "AA BB")
+        if kind == "engine":
+            result.display(cfg)
+            sm.idaapi.msg.assert_called_with("Signature: AA BB\n")
         finder = sm.XrefFinder()
         self.assertEqual(finder.count_code_xrefs_to(4), 0)
         self.assertEqual(list(finder.iter_code_xrefs_to(4)), [])

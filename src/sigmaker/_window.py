@@ -142,13 +142,27 @@ class SigMakerContent:
         self._generate.setPopupMode(W.QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         menu = W.QMenu(self._generate)
         self._generate.setMenu(menu)
+        self._selection_range = None
+        self._selection_mode = 0
+        self._selection_modes = []
+        for label, handler in (
+            ("Entire selection", self._plugin._action_copy_selection),
+            ("Shortest unique in selection", self._plugin._action_shortest_selection),
+            ("Unique from selection start", self._plugin._action_selection_start),
+        ):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            index = len(self._selection_modes)
+            action.triggered.connect(lambda _=False, i=index: self._choose_selection(i))
+            self._selection_modes.append((action, handler))
+        menu.aboutToShow.connect(self._update_context)
+        menu.addSeparator()
         for label, handler in (
             ("At cursor", self._plugin._action_create_cursor),
             ("Shortest unique in function", self._plugin._action_create_function),
             ("From function entry", self._plugin._action_function_entry),
             ("Entire function", self._plugin._action_entire_function),
             ("From cross-references", self._plugin._action_create_xrefs),
-            ("From selection", self._plugin._action_copy_selection),
         ):
             menu.addAction(label).triggered.connect(lambda _=False, fn=handler: fn())
         self._generate.clicked.connect(self._generate_primary)
@@ -212,10 +226,37 @@ class SigMakerContent:
             self._feedback.hide()
             self._copy_button.hide()
 
+    def _describe_range(self, start, end):
+        title = f"{end - start:,} bytes"
+        span = f"{start:#x} – {end - 1:#x}"
+        self._source.setText(f"<b>{title}</b> &nbsp; {span}")
+        self._source.setToolTip(f"{title} · {span}")
+
+    def _choose_selection(self, index):
+        previous = self._selection_range
+        self._selection_mode = index
+        handler = self._update_context()
+        if previous is not None and previous == self._selection_range:
+            handler()
+
     def _update_context(self):
-        selected = False
+        selection = None
         with contextlib.suppress(Exception):
-            selected, _, _ = idaapi.read_range_selection(idaapi.get_current_viewer())
+            selected, start, end = idaapi.read_range_selection(idaapi.get_current_viewer())
+            if selected and end > start:
+                selection = (start, end)
+        if selection != self._selection_range:
+            self._selection_range = selection
+            self._selection_mode = 0
+        for i, (action, _) in enumerate(self._selection_modes):
+            action.setEnabled(selection is not None)
+            action.setChecked(selection is not None and i == self._selection_mode)
+        if selection is not None:
+            if self._rows.isVisibleTo(self._tabs):
+                self._describe_range(*selection)
+            action, handler = self._selection_modes[self._selection_mode]
+            self._generate.setText(action.text())
+            return handler
         data = False
         with contextlib.suppress(Exception):
             ea = idaapi.get_screen_ea()
@@ -224,9 +265,6 @@ class SigMakerContent:
             if idaapi.is_mapped(ea):
                 flags = idaapi.get_flags(ea)
                 data = idaapi.is_data(flags) and not idaapi.is_code(flags)
-        if selected:
-            self._generate.setText("Copy selection")
-            return self._plugin._action_copy_selection
         if data:
             self._generate.setText("From xrefs")
             return self._plugin._action_create_xrefs
@@ -285,6 +323,8 @@ class SigMakerContent:
     def _build_search(self, layout, container):
         W, _, C = self._qt
         self._search_edit = W.QLineEdit()
+        # The default 32,767 characters can silently turn a range into a prefix.
+        self._search_edit.setMaxLength(2**31 - 1)
         self._search_edit.setPlaceholderText("Paste a signature in any supported format")
         self._search_edit.setFont(self._mono)
         self._search_edit.setClearButtonEnabled(True)
@@ -543,7 +583,10 @@ class SigMakerContent:
             result, settings, edits=self._chunk_edits.get(self._chunk_index),
             verify_range=bool(self._chunks),
         )
-        if result.address is not None:
+        if self._unchecked_range and not self._chunks and result.address is not None:
+            start = int(result.address)
+            self._describe_range(start, start + len(result.signature))
+        elif result.address is not None:
             groups = self._editor.groups
             self._describe_address(int(result.address), groups[0].mode if groups else "")
         else:

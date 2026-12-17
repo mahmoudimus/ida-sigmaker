@@ -311,9 +311,57 @@ class QtTests(unittest.TestCase):
         self.assertTrue(ui._generation_context.isHidden())
         self.assertEqual(editor.text(), "0A 0B 0C 0D 0E 0F")
 
+    def test_selection_menu_tracks_range_and_revalidates_before_dispatch(self):
+        ui = self.ui
+        menu = ui._generate.menu()
+        modes = menu.actions()[:3]
+        self.assertEqual([a.text() for a in modes], [
+            "Entire selection", "Shortest unique in selection", "Unique from selection start",
+        ])
+        with patch.object(self.sm.idaapi, "read_range_selection", return_value=(True, 0, 4096)) as read:
+            menu.aboutToShow.emit()
+            self.assertEqual(ui._generate.text(), "Entire selection")
+            self.assertIn("4,096 bytes", ui._source.text())
+            self.assertIn("0xfff", ui._source.text())
+            for action, handler in zip(modes, (
+                ui._plugin._action_copy_selection,
+                ui._plugin._action_shortest_selection,
+                ui._plugin._action_selection_start,
+            )):
+                action.trigger()
+                handler.assert_called_once_with()
+                self.assertEqual(ui._generate.text(), action.text())
+                self.assertEqual([a for a in modes if a.isChecked()], [action])
+                ui._generate.click()
+                self.assertEqual(handler.call_count, 2)
+            read.return_value = (True, 1, 4097)
+            ui._generate.click()
+            self.assertEqual(ui._generate.text(), "Entire selection")
+            self.assertEqual(ui._plugin._action_copy_selection.call_count, 3)
+            read.return_value = (False, 0, 0)
+            modes[1].trigger()
+            self.assertEqual(ui._plugin._action_shortest_selection.call_count, 2)
+            self.assertFalse(any(a.isEnabled() or a.isChecked() for a in modes))
+
+    def test_find_edited_preserves_long_pattern(self):
+        sm, ui = self.sm, self.ui
+        sig = sm.Signature([sm.SignatureByte(0x90, False)] * 12000 + [sm.SignatureByte(0xCC, False)])
+        text = format(sig, "ida")
+        with patch.object(sm.SignatureSearcher, "from_signature") as factory:
+            factory.return_value.search.return_value = sm.SearchResults([sm.Match(0)], text)
+            ui.show_signature_result(
+                sm.GeneratedSignature(sig, sm.Match(0)), sm.SigMakerSettings(), unchecked_range=True
+            )
+            self.assertIn("12,001 bytes", ui._source.text())
+            self.assertIn("0x2ee0", ui._source.text())
+            factory.assert_not_called()
+            ui._editor.find.click()
+            factory.assert_called_once_with(text)
+            self.assertIn("Unique", ui._editor.status.text())
+
     def test_split_actions_and_xref_activation(self):
         ui = self.ui
-        actions = ui._generate.menu().actions()
+        actions = ui._generate.menu().actions()[4:]
         for action, method in zip(
             actions,
             (
@@ -322,14 +370,13 @@ class QtTests(unittest.TestCase):
                 "_action_function_entry",
                 "_action_entire_function",
                 "_action_create_xrefs",
-                "_action_copy_selection",
             ),
         ):
             action.trigger()
             getattr(ui._plugin, method).assert_called_once_with()
         self.assertEqual([action.text() for action in actions], [
             "At cursor", "Shortest unique in function", "From function entry",
-            "Entire function", "From cross-references", "From selection",
+            "Entire function", "From cross-references",
         ])
         ui.show_rows("Xrefs", [(0x1200, "0x1200", "2 bytes", "AA CC")])
         ui._copy_button.click()

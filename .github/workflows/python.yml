@@ -151,7 +151,7 @@ jobs:
                       ulimit -v 2097152
                       set -e
                       pip install coverage tomli
-                      coverage run --branch --source=src --data-file=.coverage.unit -m unittest tests.unit_test_sigmaker tests.unit_test_packaging tests.unit_test_project tests.unit_test_project_storage tests.unit_test_embedder -v
+                      coverage run --branch --source=src --data-file=.coverage.unit -m unittest tests.unit_test_sigmaker tests.unit_test_packaging tests.unit_test_project tests.unit_test_project_storage tests.unit_test_embedder tests.unit_test_selection -v
                       python -m unittest tests.integration_test_sigmaker -v
                       python -m unittest tests.integration_test_project -v
                       coverage combine .coverage.unit .coverage.integration.*

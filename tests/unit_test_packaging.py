@@ -209,7 +209,7 @@ class TestCoverageConfiguration(unittest.TestCase):
         self.assertIn(
             "-m unittest tests.unit_test_sigmaker tests.unit_test_packaging "
             "tests.unit_test_project tests.unit_test_project_storage "
-            "tests.unit_test_embedder -v",
+            "tests.unit_test_embedder tests.unit_test_selection -v",
             workflow,
         )
         self.assertIn(

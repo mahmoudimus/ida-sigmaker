@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -250,3 +251,108 @@ class EditorTests(unittest.TestCase):
         e.load(self.result, self.settings)
         self.assertEqual(len(e.cells), 6)
         self.assertFalse(e.next.isVisible())
+
+    def test_large_selection_is_lazy_and_actions_use_the_full_pattern(self):
+        sm, e = self.sm, self.editor
+        self.host._unchecked_range = True
+        sig = sm.Signature(sm.SignatureByte(i % 256, i in (2, 512)) for i in range(513))
+        result = sm.GeneratedSignature(sig, sm.Match(0x1234))
+        settings = sm.SigMakerSettings(
+            scope_to_segment=True, preferred_format=sm.SignatureType.Mask
+        )
+        e.cells[0].click()
+        self.assertTrue(e._timer.isActive())
+        lengths = []
+        original = sm.Signature.__format__
+
+        def track(pattern, fmt):
+            lengths.append(len(pattern))
+            return original(pattern, fmt)
+
+        with (
+            patch.object(sm.Signature, "__format__", track),
+            patch.object(sm._editor, "_instruction_groups") as decode,
+        ):
+            e.load(result, settings)
+            self.assertTrue(e.formats[settings.preferred_format].isChecked())
+            for button in e.formats.values():
+                button.click()
+            decode.assert_not_called()
+        self.assertEqual(set(lengths), {128})
+        self.assertFalse(e._timer.isActive())
+        self.assertFalse(e.cells)
+        self.assertFalse(e.groups)
+        for control in (e._area, e._pager, e.detail, e.hint, e.undo, e.reset):
+            self.assertFalse(control.isVisible())
+        self.assertIn("Unchecked", e.status.text())
+        self.assertIn("513 bytes", e.info.text())
+        self.assertIn("2 wildcards", e.info.text())
+        self.assertTrue(e.find.isVisible())
+        self.assertEqual(e.find.text(), "Check uniqueness")
+        self.assertTrue(e.add.isEnabled())
+        self.assertTrue(e.export.isVisible())
+        for fmt, button in e.formats.items():
+            button.click()
+            self.assertIn("128 of 513", e.feedback.text())
+            self.assertEqual(e.copy.text(), "Copy all")
+            e.copy.click()
+            self.assertEqual(self.app.clipboard().text(), format(sig, fmt.value))
+        self.app.clipboard().clear()
+        e.widget.activateWindow()
+        e.output.setFocus()
+        e.output.selectAll()
+        self.app.processEvents()
+        QTest.keyClick(e.output, C.Qt.Key.Key_C, C.Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(self.app.clipboard().text(), format(sig, fmt.value))
+        with patch.object(W.QFileDialog, "getSaveFileName", return_value=("", "")):
+            e.export.click()
+        self.assertEqual(e.export.text(), "Export…")
+        with TemporaryDirectory() as directory:
+            path = Path(directory, "pattern.txt")
+            with patch.object(
+                W.QFileDialog, "getSaveFileName", return_value=(str(path), "")
+            ):
+                e.export.click()
+            self.assertEqual(path.read_text(), format(sig, fmt.value))
+        e.find.click()
+        self.host._find_edited.assert_called_once_with(format(sig, "ida"), 0x1234)
+
+    def test_selection_boundary_and_chunk_transitions(self):
+        sm, e = self.sm, self.editor
+        self.host._unchecked_range = True
+        sig = sm.Signature(self.result.signature * 86)
+        result = sm.GeneratedSignature(sig, sm.Match(0x1234))
+        e.load(result, self.settings)
+        e.load(result, self.settings, verify_range=True)
+        self.assertTrue(e.next.isVisible())
+        self.assertTrue(e.cells)
+        e.load(result, self.settings)
+        e.load(sm.GeneratedSignature(sm.Signature(sig[:512])), self.settings)
+        self.assertTrue(e.cells)
+        self.assertFalse(e.next.isVisible())
+        self.assertFalse(e.export.isVisible())
+        self.assertTrue(e.detail.isVisible())
+        self.assertTrue(e.find.isVisible())
+        self.assertEqual(e.find.text(), "Find matches")
+        self.assertNotIn("Preview", e.feedback.text())
+        e.cells[0].click()
+        self.assertTrue(e.text().startswith("? "))
+
+    def test_preview_fits_eight_rows_and_restores_compact_height(self):
+        sm, e = self.sm, self.editor
+        self.host._unchecked_range = True
+        compact = e.output.minimumHeight()
+        e.widget.resize(900, 240)
+        e.load(
+            sm.GeneratedSignature(sm.Signature(self.result.signature * 86)),
+            self.settings,
+        )
+        self.app.processEvents()
+        self.assertEqual(e.output.blockCount(), 8)
+        self.assertGreaterEqual(
+            e.output.minimumHeight(), 8 * e.output.fontMetrics().lineSpacing() + 14
+        )
+        self.assertEqual(e.output.verticalScrollBar().maximum(), 0)
+        e.load(self.result, self.settings)
+        self.assertEqual(e.output.minimumHeight(), compact)
+        self.assertEqual(e.output.maximumHeight(), compact)

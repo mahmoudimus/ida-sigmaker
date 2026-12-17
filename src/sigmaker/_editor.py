@@ -25,6 +25,7 @@ class _SignatureEditor:
     """Edit a private mask over the original bytes. Only Copy writes the clipboard."""
 
     _PAGE_SIZE = 512
+    _PREVIEW_SIZE = 128
 
     def __init__(self, host):
         self._host = host
@@ -58,7 +59,7 @@ class _SignatureEditor:
             layout.addLayout(line)
             return line
 
-        top = row()
+        self._top = top = row()
         self.status = W.QLabel()
         self.status.setWordWrap(True)
         self.info = W.QLabel()
@@ -112,15 +113,25 @@ class _SignatureEditor:
             choices.addWidget(button)
             self.formats[fmt] = button
         choices.addStretch()
-        self.output = W.QPlainTextEdit()
+
+        class Output(W.QPlainTextEdit):
+            def keyPressEvent(self, event):
+                # The text widget can claim Copy before the editor shortcut.
+                if editor._preview and event.matches(G.QKeySequence.StandardKey.Copy):
+                    editor._copy()
+                    return
+                super().keyPressEvent(event)
+
+        self.output = Output()
         self.output.setReadOnly(True)
         self.output.setFont(self._mono)
-        self.output.setFixedHeight(self.output.fontMetrics().lineSpacing() * 3 + 14)
+        self._max_height = self.output.maximumHeight()
         layout.addWidget(self.output)
-        actions = row()
+        self._actions = actions = row()
         key = G.QKeySequence(G.QKeySequence.StandardKey.Copy)
         native = key.toString(G.QKeySequence.SequenceFormat.NativeText)
-        self.feedback = W.QLabel(f"{native}   Copy signature")
+        self._copy_hint = f"{native}   Copy signature"
+        self.feedback = W.QLabel()
         actions.addWidget(self.feedback, 1)
         self.find = self._button("Find matches", self._find)
         self.copy = self._button("Copy", self._copy)
@@ -132,6 +143,8 @@ class _SignatureEditor:
         )
         self.add = self._button("Add to project…", host._project_page.add_signature)
         actions.addWidget(self.add)
+        self.export = self._button("Export…", self._export)
+        actions.addWidget(self.export)
         actions.addWidget(self.find)
         actions.addWidget(self.copy)
         shortcut = getattr(G, "QShortcut", None) or W.QShortcut
@@ -152,7 +165,7 @@ class _SignatureEditor:
             self._status("Edited · unchecked")
 
     def text(self):
-        return self._text
+        return format(self._signature, self._fmt.value) if self._preview else self._text
 
     def edits(self):
         return self._mask, self._trail, self._fmt
@@ -163,9 +176,48 @@ class _SignatureEditor:
         self._scope = self._address if settings.scope_to_segment else None
         self._count = result.match_count
         self._partial = result.status == GenerationStatus.PARTIAL_ON_CANCEL
-        self._unchecked = self._address is None or getattr(
-            self._host, "_unchecked_range", False
+        unchecked_range = getattr(self._host, "_unchecked_range", False)
+        self._unchecked = self._address is None or unchecked_range
+        self._preview = (
+            unchecked_range
+            and not verify_range
+            and len(result.signature) > self._PAGE_SIZE
         )
+        for control in (self._area, self.detail, self.hint, self.undo, self.reset):
+            control.setVisible(not self._preview)
+        self._pager.setVisible(
+            not self._preview and len(result.signature) > self._PAGE_SIZE
+        )
+        self.export.setVisible(self._preview)
+        if self._preview and self._top.indexOf(self.find) < 0:
+            self._top.addWidget(self.find)
+        elif not self._preview and self._actions.indexOf(self.find) < 0:
+            self._actions.insertWidget(self._actions.indexOf(self.copy), self.find)
+        self.find.setText("Check uniqueness" if self._preview else "Find matches")
+        rows = self._PREVIEW_SIZE // 16 if self._preview else 3
+        height = self.output.fontMetrics().lineSpacing() * rows + 14
+        self.output.setMaximumHeight(self._max_height if self._preview else height)
+        self.output.setMinimumHeight(height)
+        if self._preview:
+            self.groups = []
+            self.cells = []
+            self._blocks = []
+            panel = self._area.takeWidget()
+            if panel is not None:
+                panel.deleteLater()
+            self._trail = []
+            self._signature = Signature(result.signature)
+            size = len(self._signature)
+            count = sum(b.is_wildcard for b in self._signature)
+            self.info.setText(
+                f"{size:,} bytes  ·  {count:,} wildcard" + ("s" if count != 1 else "")
+            )
+            self._status("Unchecked selection" if count < size else "Keep a fixed byte")
+            for button in (self.add, self.find, self.copy, self.export):
+                button.setEnabled(count < size)
+            self._format(settings.preferred_format)
+            return
+        self.feedback.setText(self._copy_hint)
         self._raw = bytes(b.value for b in result.signature)
         self._initial = frozenset(
             i for i, b in enumerate(result.signature) if b.is_wildcard
@@ -177,7 +229,6 @@ class _SignatureEditor:
         self._anchor = None
         self.detail.setChecked(getattr(settings, "show_operands", False))
         self._pages = [0]
-        self._pager.setVisible(len(self._raw) > self._PAGE_SIZE)
         self._show_page()
         self._render()
 
@@ -419,6 +470,22 @@ class _SignatureEditor:
     def _format(self, fmt):
         self._fmt = fmt
         self.formats[fmt].setChecked(True)
+        if self._preview:
+            prefix = Signature(self._signature[: self._PREVIEW_SIZE])
+            text = format(prefix, fmt.value)
+            if fmt.value == "ida":
+                tokens = text.split()
+                text = "\n".join(
+                    " ".join(t.rjust(2) for t in tokens[i : i + 16])
+                    for i in range(0, len(tokens), 16)
+                )
+            self.output.setPlainText(text)
+            self.feedback.setText(
+                f"Previewing first {len(prefix)} of {len(self._signature):,} bytes"
+            )
+            self.export.setText("Export…")
+            self.copy.setText("Copy all")
+            return
         self._text = format(self._signature, fmt.value)
         preview = self._text if len(self._text) <= 8192 else self._text[:8192] + "…"
         self.output.setPlainText(preview)
@@ -511,8 +578,27 @@ class _SignatureEditor:
         self.stop()
         self._host._find_edited(format(self._signature, "ida"), self._scope)
 
+    def _export(self):
+        W, _, C = self._host._qt
+        path, _ = W.QFileDialog.getSaveFileName(
+            self.widget, "Export entire pattern", "selection.txt"
+        )
+        if not path:
+            return
+        output = C.QSaveFile(path)
+        data = self.text().encode("utf-8")
+        if (
+            not output.open(C.QIODevice.OpenModeFlag.WriteOnly)
+            or output.write(data) != len(data)
+            or not output.commit()
+        ):
+            W.QMessageBox.warning(self.widget, "Export failed", output.errorString())
+            return
+        self.export.setText("Exported")
+
     def _copy(self):
         if self.copy.isEnabled():
+            success = "Copied all" if self._preview else "Copied"
             self.copy.setText(
-                "Copied" if Clipboard.set_text(self.text()) else "Copy failed"
+                success if Clipboard.set_text(self.text()) else "Copy failed"
             )

@@ -2962,10 +2962,27 @@ def _validated_trimmed_signature(
     return None
 
 
+def _selection_instructions(start: int, end: int):
+    """Resume after data or decode failures with one exact byte per anchor."""
+    walker = InstructionWalker(start, end)
+    while walker.cursor < end:
+        ea = walker.cursor
+        if is_address_marked_as_code(ea):
+            decoded = next(walker, None)
+            if decoded is not None:
+                yield decoded
+                continue
+        elif idaapi_user_canceled():
+            raise UserCanceledError("Selection search canceled")
+        yield ea, None, 1
+        walker.cursor += 1
+
+
 def _decode_function_for_anchors(
     pfn: "idaapi.func_t",
     processor: "InstructionProcessor",
     cfg: "SigMakerConfig",
+    *, selection: bool = False,
 ) -> list[_DecodedInstruction]:
     """Decode a function's instructions once and capture per-instruction
     data for use across all anchor growth loops.
@@ -2984,7 +3001,8 @@ def _decode_function_for_anchors(
         return []
 
     decoded: list[_DecodedInstruction] = []
-    for ea, ins, ins_len in InstructionWalker(pfn.start_ea, pfn.end_ea):
+    walk = _selection_instructions if selection else InstructionWalker
+    for ea, ins, ins_len in walk(pfn.start_ea, pfn.end_ea):
         offset = ea - pfn.start_ea
         if offset < 0 or offset + ins_len > len(func_bytes):
             break
@@ -2992,7 +3010,7 @@ def _decode_function_for_anchors(
 
         operand_offb = 0
         operand_length = 0
-        if cfg.wildcard_operands:
+        if ins is not None and cfg.wildcard_operands:
             off, length = [0], [0]
             if processor.operand_processor.get_operand(
                 ins, off, length, cfg.wildcard_optimized
@@ -3052,6 +3070,13 @@ class MinimalFunctionSignatureGenerator:
                 degenerate, < MIN_USEFUL_SIG_BYTES bytes).
             UserCanceledError: If the progress reporter signals cancel.
         """
+        return self._generate(pfn, cfg)
+
+    def _generate(
+        self, pfn, cfg: SigMakerConfig, *, selection: bool = False, start_only: bool = False
+    ) -> GeneratedSignature:
+        target = "selection" if selection else "function"
+        minimum = 1 if selection else self.MIN_USEFUL_SIG_BYTES
         candidates: list[GeneratedSignature] = []
         progress = _FunctionSigProgress(
             pfn_start_ea=int(pfn.start_ea),
@@ -3060,9 +3085,9 @@ class MinimalFunctionSignatureGenerator:
             best_size=cfg.max_single_signature_length,
         )
 
-        decoded = _decode_function_for_anchors(pfn, self.processor, cfg)
+        decoded = _decode_function_for_anchors(pfn, self.processor, cfg, selection=selection)
         if not decoded:
-            raise Unexpected("No unique signature within function")
+            raise Unexpected(f"No unique signature within {target}")
 
         speedups = _Speedups.current()
         use_speedups = speedups.available
@@ -3086,20 +3111,21 @@ class MinimalFunctionSignatureGenerator:
             index = _ByteIndex.build(data_mv)
             search_ranges = _buffer_search_range_arrays(buf, len(data_mv))
 
+        anchors = decoded[:1] if start_only else decoded
         # Iterate the pre-decoded anchors inside a ProgressBox so the wait
         # box shows live progress (issue #27). enumerate() keeps the index
         # for slicing while leaving the yielded item a non-int, so
         # _FunctionSigProgress falls back to current_anchor_ea for display.
         for anchor_idx, di in ProgressBox(
-            enumerate(decoded),
-            total=len(decoded),
-            initial_message=(
+            enumerate(anchors),
+            total=len(anchors),
+            initial_message="Searching selection for a unique signature" if selection else (
                 "Find shortest function signature\n\n"
                 "Trying every instruction in the function as a start point; "
                 "growing each until unique and keeping the shortest.\n\n"
                 "Press Cancel to stop"
             ),
-            format_message=progress,
+            format_message=None if selection else progress,
         ):
             if (
                 self.progress_reporter is not None
@@ -3122,10 +3148,11 @@ class MinimalFunctionSignatureGenerator:
                 progress=progress,
                 index=index,
                 search_ranges=search_ranges,
+                selection=selection,
             )
             if sig is None:
                 continue
-            if len(sig) < self.MIN_USEFUL_SIG_BYTES:
+            if len(sig) < minimum:
                 continue
 
             candidate = GeneratedSignature(sig, Match(di.ea))
@@ -3133,14 +3160,23 @@ class MinimalFunctionSignatureGenerator:
             progress.best_size = min(progress.best_size, len(sig))
 
             wildcard_count = sum(1 for b in sig if b.is_wildcard)
-            if len(sig) <= self.MIN_USEFUL_SIG_BYTES and wildcard_count == 0:
+            if len(sig) <= minimum and wildcard_count == 0:
                 break
 
         if not candidates:
-            raise Unexpected("No unique signature within function")
+            raise Unexpected(f"No unique signature within {target}")
 
         candidates.sort()
-        return candidates[0]
+        best = candidates[0]
+        if selection and buf is not None:
+            # Recheck the final trimmed pattern against its actual origin.
+            matches = SignatureSearcher.find_all(
+                f"{best.signature:ida}", buf=buf, skip_more_than_one=True,
+                raise_on_cancel=True,
+            )
+            if matches != [best.address]:
+                raise Unexpected("Could not verify a unique match at the selected address")
+        return best
 
     def _grow_unique_from_decoded(
         self,
@@ -3154,6 +3190,7 @@ class MinimalFunctionSignatureGenerator:
         search_ranges: typing.Optional[
             tuple[typing.Sequence[int], typing.Sequence[int]]
         ] = None,
+        selection: bool = False,
     ) -> typing.Optional[Signature]:
         """Grow a signature from ``decoded[anchor_idx]`` forward until unique.
 
@@ -3193,8 +3230,32 @@ class MinimalFunctionSignatureGenerator:
             prev_len = len(sig)
             self._append_decoded_to_sig(sig, decoded[i])
 
-            if len(sig) > max_len:
+            over_budget = len(sig) > max_len
+            if over_budget and not selection:
                 return None
+
+            if selection and (over_budget or seed_buf is None or len(sig) < min_useful):
+                # A long final instruction can still beat the best candidate
+                # when its trailing wildcard operand is removed.
+                trimmed = Signature(sig)
+                trimmed.trim_signature()
+                if len(trimmed) > max_len:
+                    return None
+                # The fallback scanner can stop after two matches. Cancellation
+                # must raise, since a partial scan can report a single hit.
+                origin = decoded[anchor_idx].ea
+                scope = (
+                    SignatureSearcher._scope_for_ea(origin)
+                    if cfg.scope_to_segment and seed_buf is None else None
+                )
+                if trimmed and SignatureSearcher.find_all(
+                    f"{trimmed:ida}", buf=seed_buf, scope=scope, skip_more_than_one=True,
+                    raise_on_cancel=True,
+                ) == [Match(origin)]:
+                    return trimmed
+                if over_budget:
+                    return None
+                continue
 
             # Below MIN_USEFUL_SIG_BYTES the seed scan would enumerate every
             # match of a short, common prefix (e.g. a 1-byte instruction that
@@ -3340,7 +3401,9 @@ class RangeSignatureGenerator:
         sig.trim_signature()
         return sig
 
-    def _untrimmed(self, start_ea: int, end_ea: int, cfg: SigMakerConfig) -> Signature:
+    def _untrimmed(
+        self, start_ea: int, end_ea: int, cfg: SigMakerConfig, *, clip_end: bool = False
+    ) -> Signature:
         """Preserve trailing wildcard operands for exact function chunks."""
         sig = Signature()
 
@@ -3353,7 +3416,10 @@ class RangeSignatureGenerator:
         walker = InstructionWalker(start_ea, end_ea)
         instruction_count = 0
 
-        for cur_ea, ins, _ in walker:
+        for cur_ea, ins, size in walker:
+            if clip_end and cur_ea + size > end_ea:
+                sig.add_bytes_to_signature(cur_ea, end_ea - cur_ea, is_wildcard=False)
+                break
             # Check for cancellation via progress reporter
             if self.progress_reporter is not None and self.progress_reporter.should_cancel():
                 raise UserCanceledError("Signature generation canceled by user")
@@ -3537,6 +3603,17 @@ def _function_ranges(pfn) -> tuple[tuple[int, int], ...]:
     return (entry, *ranges)
 
 
+def _require_initialized_bytes(start: int, size: int, label: str) -> None:
+    # IDA may fill undefined bytes with zero, even on a full-length read.
+    data = idaapi.get_bytes_and_mask(start, size)
+    required = (1 << size) - 1
+    if (
+        not data or len(data[0]) != size
+        or (int.from_bytes(data[1], "little") & required) != required
+    ):
+        raise Unexpected(f"Unreadable {label} at {start:#x}")
+
+
 def _function_signatures(pfn, cfg: SigMakerConfig) -> tuple[GeneratedSignature, ...]:
     """Build one exact, unchecked pattern per range before publishing any."""
     generator = RangeSignatureGenerator(InstructionProcessor(OperandProcessor()))
@@ -3546,13 +3623,7 @@ def _function_signatures(pfn, cfg: SigMakerConfig) -> tuple[GeneratedSignature, 
             if idaapi_user_canceled():
                 raise UserCanceledError("Function generation canceled")
             size = end - start
-            # IDA may fill undefined bytes with zero, even on a full-length read.
-            data = idaapi.get_bytes_and_mask(start, size)
-            if not data or len(data[0]) != size:
-                raise Unexpected(f"Unreadable function chunk at {start:#x}")
-            required = (1 << size) - 1
-            if (int.from_bytes(data[1], "little") & required) != required:
-                raise Unexpected(f"Unreadable function chunk at {start:#x}")
+            _require_initialized_bytes(start, size, "function chunk")
             signature = generator._untrimmed(start, end, cfg)
             if len(signature) != size:
                 raise Unexpected(f"Incomplete function chunk at {start:#x}")
@@ -7652,6 +7723,40 @@ class SigMakerPlugin(idaapi.plugin_t):
         self._run_with_ui(run_and_publish, settings.to_config())
         self._append_settings_line(settings)
 
+    def _action_shortest_selection(self, ctx=None) -> None:
+        self._unique_selection(start_only=False)
+
+    def _action_selection_start(self, ctx=None) -> None:
+        self._unique_selection(start_only=True)
+
+    def _unique_selection(self, *, start_only: bool) -> None:
+        with self._action_scope():
+            selected, start, end = idaapi.read_range_selection(idaapi.get_current_viewer())
+            if not selected or end <= start:
+                raise Unexpected("Select an address range first.")
+            settings = self._settings_store.load()
+            cfg = settings.to_config()
+            if start_only:
+                end = min(end, start + cfg.max_single_signature_length)
+            if cfg.scope_to_segment:
+                scope = SignatureSearcher._scope_for_ea(start)
+                if scope is not None:
+                    end = min(end, scope[1])
+            _require_initialized_bytes(start, end - start, "selection")
+            bounds = types.SimpleNamespace(start_ea=start, end_ea=end)
+            generator = MinimalFunctionSignatureGenerator(
+                InstructionProcessor(OperandProcessor()), CheckContinuePrompt(enable_prompt=False)
+            )
+            with _cfg_policy_scope(cfg):
+                result = generator._generate(bounds, cfg, selection=True, start_only=start_only)
+            offset = int(result.address) - start
+            label = "Selection start" if start_only else "Shortest unique in selection"
+            context = f"{label} · +{offset:#x} · {len(result.signature)} bytes"
+            idaapi.msg(f"{context}\n")
+            result.display(cfg)
+            self._print_other_formats(result, cfg)
+            self._publish_to_panel(result, settings, context=context)
+
     def _action_copy_selection(self, ctx=None) -> None:
         settings = self._settings_store.load()
         self._run_with_ui(self._do_copy_selection, settings.to_config())
@@ -7679,8 +7784,8 @@ class SigMakerPlugin(idaapi.plugin_t):
     def _result_surface(self):
         """The SigMaker window, only if it is already open.
 
-        Create verbs never open UI on their own; results always reach the
-        Output window and clipboard regardless.
+        Create verbs never open UI on their own. Large full selections
+        stay in the editor when it is open.
         """
         return SigMakerDialog.shown()
 
@@ -7792,7 +7897,20 @@ class SigMakerPlugin(idaapi.plugin_t):
                 "range.\n\n"
                 "Press Cancel to stop"
             ):
-                signature = SignatureMaker().make_signature(start, cfg, end=end)
+                in_editor = self._result_surface() is not None
+                if in_editor:
+                    _require_initialized_bytes(start, end - start, "selection")
+                    generator = RangeSignatureGenerator(InstructionProcessor(OperandProcessor()))
+                    with _cfg_policy_scope(cfg):
+                        sig = generator._untrimmed(start, end, cfg, clip_end=True)
+                    if len(sig) != end - start:
+                        raise Unexpected("Could not read the entire selection")
+                    signature = GeneratedSignature(sig)
+                else:
+                    signature = SignatureMaker().make_signature(start, cfg, end=end)
+            if in_editor and end - start > 512:
+                self._publish_range(signature, start)
+                return
             signature.display(cfg)
             self._print_other_formats(signature, cfg)
             self._publish_range(signature, start)

@@ -1319,8 +1319,8 @@ def settings_summary(settings: SigMakerSettings) -> str:
 _FORMAT_LABELS: typing.Dict[SignatureType, str] = {
     SignatureType.IDA: "IDA",
     SignatureType.x64Dbg: "x64Dbg",
-    SignatureType.Mask: "C + mask",
-    SignatureType.BitMask: "C + bitmask",
+    SignatureType.Mask: "C (mask)",
+    SignatureType.BitMask: "C (bitmask)",
 }
 
 
@@ -7114,8 +7114,8 @@ Scope:
 Preferred output format (all formats are always printed; this one goes to the clipboard):
 <#Example - E8 ? ? ? ? 45 33 F6#IDA:{rIDASig}>
 <#Example - E8 ?? ?? ?? ?? 45 33 F6#x64Dbg:{rx64DbgSig}>
-<#C byte array plus x/? string mask#C + mask:{rByteArrayMaskSig}>
-<#C byte array plus bitmask#C + bitmask:{rRawBytesBitmaskSig}>{rPreferredFormat}>
+<#C byte array plus x/? string mask#C (mask):{rByteArrayMaskSig}>
+<#C byte array plus bitmask#C (bitmask):{rRawBytesBitmaskSig}>{rPreferredFormat}>
 
 Limits and prompts:
 <#Print top X shortest signatures when generating xref signatures#Top X xref signatures:{nPrintTopX}>

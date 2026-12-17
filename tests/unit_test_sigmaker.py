@@ -9701,7 +9701,7 @@ class TestRenderAllFormats(CoveredUnitTest):
         rows = sigmaker.render_all_formats(self._sig())
         self.assertEqual(
             [label for label, _ in rows],
-            ["IDA", "x64Dbg", "C + mask", "C + bitmask"],
+            ["IDA", "x64Dbg", "C (mask)", "C (bitmask)"],
         )
 
     def test_rows_match_format_spec_output(self):
@@ -9709,8 +9709,8 @@ class TestRenderAllFormats(CoveredUnitTest):
         rows = dict(sigmaker.render_all_formats(sig))
         self.assertEqual(rows["IDA"], format(sig, "ida"))
         self.assertEqual(rows["x64Dbg"], format(sig, "x64dbg"))
-        self.assertEqual(rows["C + mask"], format(sig, "mask"))
-        self.assertEqual(rows["C + bitmask"], format(sig, "bitmask"))
+        self.assertEqual(rows["C (mask)"], format(sig, "mask"))
+        self.assertEqual(rows["C (bitmask)"], format(sig, "bitmask"))
         self.assertEqual(rows["IDA"], "E8 ? 45")
 
 

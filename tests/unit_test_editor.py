@@ -80,10 +80,12 @@ class EditorTests(unittest.TestCase):
         e.undo.click()
         self.assertEqual(e.text(), initial)
         self.assertEqual(self.app.clipboard().text(), "unchanged")
-        for button, (_, value) in zip(
+        for button, (label, value) in zip(
             e.formats, self.sm.render_all_formats(self.result.signature)
         ):
+            self.assertEqual(button.text(), label)
             button.click()
+            self.assertEqual(e.copy.text(), "Copy " + label)
             e.copy.click()
             self.assertEqual(self.app.clipboard().text(), value)
         e.find.click()

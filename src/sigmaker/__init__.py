@@ -7479,6 +7479,150 @@ def _project_worker_types(C):
     return Events, Receiver, Worker
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ProjectRead:
+    """Database state at the start of one resolution, including live reads."""
+
+    revision: int | None
+    generation: int
+    snapshot: _ProjectSnapshot | None
+
+
+class _ProjectCache:
+    """Watch one open IDB and retain only complete, verified snapshots."""
+
+    def __init__(self):
+        self.snapshot = None
+        self.limit = 0
+        self.database_hooks = self.undo_hooks = None
+        self.generation = 0
+
+    @staticmethod
+    def revision():
+        counter = getattr(idaapi, "inf_get_database_change_count", None)
+        if counter is None:
+            with contextlib.suppress(ImportError):
+                from ida_ida import inf_get_database_change_count as counter
+        try:
+            value = counter() if counter else None
+            return value if type(value) is int else None
+        except Exception:
+            return None
+
+    def invalidate(self):
+        self.snapshot = None
+        self.generation += 1
+
+    def drop_hooks(self):
+        self.invalidate()
+        for hook in (self.database_hooks, self.undo_hooks):
+            if hook is not None:
+                with contextlib.suppress(Exception):
+                    hook.unhook()
+        self.database_hooks = self.undo_hooks = None
+
+    def watch_database(self):
+        if self.database_hooks is not None:
+            return True
+        try:
+            from ida_idp import IDB_Hooks, IDP_Hooks
+
+            if not all(
+                callable(getattr(base, event, None))
+                for base, event in (
+                    (IDB_Hooks, "byte_patched"),
+                    (IDB_Hooks, "closebase"),
+                    (IDP_Hooks, "ev_replaying_undo"),
+                    (IDP_Hooks, "ev_ending_undo"),
+                )
+            ):
+                return False
+
+            cache = self
+
+            class DatabaseHooks(IDB_Hooks):
+                def changed(self, *_):
+                    cache.invalidate()
+
+                byte_patched = closebase = allsegs_moved = changed
+                segm_added = segm_deleted = segm_moved = changed
+                segm_start_changed = segm_end_changed = changed
+                segment_added = segment_deleted = segment_moved = changed
+                segment_start_changed = segment_end_changed = changed
+
+            class UndoHooks(IDP_Hooks):
+                def ev_replaying_undo(self, *_):
+                    cache.invalidate()
+                    return 0
+
+                ev_ending_undo = ev_replaying_undo
+
+            self.database_hooks = DatabaseHooks()
+            self.undo_hooks = UndoHooks()
+            if self.database_hooks.hook() and self.undo_hooks.hook():
+                return True
+        except Exception:
+            pass
+        self.drop_hooks()
+        return False
+
+    @staticmethod
+    def static_database():
+        try:
+            return not idaapi.is_debugger_on()
+        except Exception:
+            return False
+
+    def set_limit(self, mib):
+        self.limit = mib * 1024**2
+        if self.snapshot and not self.snapshot.fits(self.limit):
+            self.snapshot = None
+
+    def begin(self, *, reuse_mib=None, restoring=False):
+        revision = self.revision()
+        snapshot = None
+        if not restoring:
+            # Apply and script preflights discard cached bytes and read live.
+            self.set_limit(reuse_mib or 0)
+            snapshot = self.prepare_snapshot(revision)
+        return _ProjectRead(revision, self.generation, snapshot)
+
+    def prepare_snapshot(self, revision):
+        # Patches alone miss put_bytes and revert_byte. Undo can restore a
+        # previous revision, so both a counter and notifications are required.
+        if self.limit <= 0 or revision is None or not self.static_database() or not self.watch_database():
+            self.snapshot = None
+            return None
+        layout = tuple(_project_segments())
+        if self.snapshot and self.snapshot.revision == revision and self.snapshot.layout == layout:
+            return self.snapshot
+        self.snapshot = None
+        snapshot = _ProjectSnapshot(revision, layout)
+        return snapshot if snapshot.fits(self.limit) else None
+
+    def validate(self, read, *, final=False, same_database=True):
+        snapshot = read.snapshot
+        if (
+            not same_database
+            or read.generation != self.generation
+            or read.revision != self.revision()
+            or (snapshot and not self.static_database())
+            or (final and snapshot and snapshot.layout != tuple(_project_segments()))
+        ):
+            self.invalidate()
+            raise ValueError("Database changed. Resolve and review again.")
+
+    def retain(self, read):
+        # Settings and database notifications can change during publication.
+        snapshot = read.snapshot
+        if (
+            snapshot and snapshot.complete
+            and snapshot.fits(self.limit)
+            and read.generation == self.generation
+        ):
+            self.snapshot = snapshot
+
+
 class _ProjectPage:
     """Session, import preview and explicit rename review in the Project tab."""
 
@@ -7499,10 +7643,8 @@ class _ProjectPage:
             self.receiver.receive, C.Qt.ConnectionType.QueuedConnection
         )
         self.job = self.token = None
-        self.byte_snapshot = self.job_snapshot = None
-        self.cache_limit = 0
-        self.snapshot_hooks = self.undo_hooks = None
-        self.generation = 0
+        self.cache = _ProjectCache()
+        self.read = None
         self.scanning = False
         self.outcome = ""
         self.displayed = None
@@ -7627,7 +7769,7 @@ class _ProjectPage:
             if key == self.key:
                 return
             self.abort()
-            self.drop_hooks()
+            self.cache.drop_hooks()
             self.key = key
             self.reviewing = self.saved = False
             self.incoming = self.project = None
@@ -7654,113 +7796,6 @@ class _ProjectPage:
             self.tree.clear()
             self.note.setText(str(exc))
 
-    @staticmethod
-    def revision():
-        counter = getattr(idaapi, "inf_get_database_change_count", None)
-        if counter is None:
-            with contextlib.suppress(ImportError):
-                from ida_ida import inf_get_database_change_count as counter
-        try:
-            value = counter() if counter else None
-            return value if type(value) is int else None
-        except Exception:
-            return None
-
-    def invalidate(self):
-        self.byte_snapshot = None
-        self.generation += 1
-
-    def drop_hooks(self):
-        self.invalidate()
-        for hook in (self.snapshot_hooks, self.undo_hooks):
-            if hook is not None:
-                with contextlib.suppress(Exception):
-                    hook.unhook()
-        self.snapshot_hooks = self.undo_hooks = None
-
-    def watch_database(self):
-        if self.snapshot_hooks is not None:
-            return True
-        try:
-            from ida_idp import IDB_Hooks, IDP_Hooks
-
-            if not all(
-                callable(getattr(base, event, None))
-                for base, event in (
-                    (IDB_Hooks, "byte_patched"),
-                    (IDB_Hooks, "closebase"),
-                    (IDP_Hooks, "ev_replaying_undo"),
-                    (IDP_Hooks, "ev_ending_undo"),
-                )
-            ):
-                return False
-
-            page = self
-
-            class DatabaseHooks(IDB_Hooks):
-                def changed(self, *_):
-                    page.invalidate()
-
-                byte_patched = closebase = allsegs_moved = changed
-                segm_added = segm_deleted = segm_moved = changed
-                segm_start_changed = segm_end_changed = changed
-                segment_added = segment_deleted = segment_moved = changed
-                segment_start_changed = segment_end_changed = changed
-
-            class UndoHooks(IDP_Hooks):
-                def ev_replaying_undo(self, *_):
-                    page.invalidate()
-                    return 0
-
-                ev_ending_undo = ev_replaying_undo
-
-            self.snapshot_hooks = DatabaseHooks()
-            self.undo_hooks = UndoHooks()
-            if self.snapshot_hooks.hook() and self.undo_hooks.hook():
-                return True
-        except Exception:
-            pass
-        self.drop_hooks()
-        return False
-
-    @staticmethod
-    def static_database():
-        try:
-            return not idaapi.is_debugger_on()
-        except Exception:
-            return False
-
-    def set_cache_limit(self, mib):
-        self.cache_limit = mib * 1024**2
-        if self.byte_snapshot and not self.byte_snapshot.fits(self.cache_limit):
-            self.byte_snapshot = None
-
-    def prepare_snapshot(self, reuse):
-        # byte_patched alone misses put_bytes and revert_byte. The revision
-        # counter alone may be restored by undo or reused on IDB reopen.
-        if reuse:
-            self.set_cache_limit(self.host._plugin._settings_store.load().project_cache_mib)
-        if not (
-            reuse and self.cache_limit > 0 and self.start_revision is not None
-            and self.static_database() and self.watch_database()
-        ):
-            self.byte_snapshot = None
-            return None
-        layout = tuple(_project_segments())
-        existing = self.byte_snapshot
-        if existing and existing.revision == self.start_revision and existing.layout == layout:
-            return existing
-        self.byte_snapshot = None
-        snapshot = _ProjectSnapshot(self.start_revision, layout)
-        return snapshot if snapshot.fits(self.cache_limit) else None
-
-    def unchanged(self):
-        return (
-            self.start_generation == self.generation
-            and self.start_revision == self.revision()
-            and (self.job_snapshot is None or self.static_database())
-        )
-
     def resolving(self, active):
         # Keep the previous table, filter and checked rows intact until publication.
         for control, enabled in self.controls:
@@ -7777,10 +7812,10 @@ class _ProjectPage:
         if self.database() != self.key:
             self.open()
             return
-        self.start_revision = self.revision()
-        # Apply and script preflights (non-table jobs) always read live bytes.
-        self.job_snapshot = self.prepare_snapshot(table) if cached is None else None
-        self.start_generation = self.generation
+        reuse_mib = None
+        if table and cached is None:
+            reuse_mib = self.host._plugin._settings_store.load().project_cache_mib
+        self.read = self.cache.begin(reuse_mib=reuse_mib, restoring=cached is not None)
         self.controls = [
             (control, control.isEnabled())
             for control in (
@@ -7817,7 +7852,7 @@ class _ProjectPage:
         rows = cached
         if rows is None:
             rows = yield from _project_resolution_steps(
-                project, background=True, native=native, snapshot=self.job_snapshot
+                project, background=True, native=native, snapshot=self.read.snapshot
             )
         if not table:
             return (rows,)
@@ -7844,9 +7879,7 @@ class _ProjectPage:
         if self.key != self.database():
             self.open()
             return
-        if not self.unchanged():
-            self.invalidate()
-            raise ValueError("Database changed. Resolve and review again.")
+        self.cache.validate(self.read)
         # Only preparation, classification and widget creation are batched
         # on the main thread. Worker completion drives the next IDA read.
         deadline = time.monotonic() + 0.004
@@ -7856,23 +7889,7 @@ class _ProjectPage:
             except StopIteration as done:
                 if self.job is not job:
                     return
-                snapshot = self.job_snapshot
-                if (
-                    self.key != self.database()
-                    or not self.unchanged()
-                    or snapshot and snapshot.layout != tuple(_project_segments())
-                ):
-                    self.invalidate()
-                    raise ValueError("Database changed. Resolve and review again.")
-                complete = self.complete
-                self.abort()
-                complete(*done.value)
-                # A settings change during the scan can lower the retention limit.
-                if (
-                    snapshot and snapshot.complete and snapshot.fits(self.cache_limit)
-                    and self.start_generation == self.generation
-                ):
-                    self.byte_snapshot = snapshot
+                self.finish_resolution(done.value)
                 return
             if self.job is not job:
                 return
@@ -7887,6 +7904,14 @@ class _ProjectPage:
                 break
         self.note.setText(self.outcome + message)
         self.timer.start(1)
+
+    def finish_resolution(self, results):
+        read = self.read
+        self.cache.validate(read, final=True, same_database=self.key == self.database())
+        complete = self.complete
+        self.abort()
+        complete(*results)
+        self.cache.retain(read)
 
     def set_project(self, project, saved=False, *, resolved=False):
         def publish(rows, items):
@@ -7928,12 +7953,39 @@ class _ProjectPage:
             self.render([])
             self.refresh(cached=cached)
             return
+        self.render_controls()
+        if self.rows is not self.displayed:
+            self.render_rows(items)
+
+    def heading(self, current):
+        _, source, arch = self.key
+        build = self.short(source)
+        if self.stop is not None:
+            return "Reading project", "Reading a temporary copy…"
+        if self.incoming:
+            ready = sum(row.eligible(False) for row in self.rows)
+            return (
+                f"Review import · {self.short(current.name)} · {self.short(current.source)} "
+                f"({current.architecture}) → {build} ({arch})",
+                f"{ready} of {len(self.rows)} ready for rename review. "
+                "Import replaces the session only. Save to this IDB separately.",
+            )
+        if self.reviewing:
+            return f"Rename preview · {build}", "Only unique, conflict-free matches can be renamed."
+        if not current:
+            return (
+                f"No project saved in this IDB · {build} · {arch}",
+                "Review matches before saving anything to this database.",
+            )
+        message = "Saved in this IDB." if self.saved else "Session only. Closing this IDB clears the working copy."
+        return f"{self.short(current.name)} · {build} · {arch}", message
+
+    def render_controls(self):
         current = self.incoming or self.project
         busy = self.stop is not None
         home = not (busy or self.reviewing or self.incoming)
         populated = current is not None and not busy
-        _, source, arch = self.key
-        build = self.short(source)
+        empty = home and not current
         if home:
             self.host._plugin._project_session = (
                 self.key,
@@ -7941,33 +7993,16 @@ class _ProjectPage:
                 self.saved,
                 self.rows,
             )
-        if busy:
-            title = "Reading project"
-            message = "Reading a temporary copy…"
-        elif self.incoming:
-            title = f"Review import · {self.short(current.name)} · {self.short(current.source)} ({current.architecture}) → {build} ({arch})"
-            ready = sum(row.eligible(False) for row in self.rows)
-            message = f"{ready} of {len(self.rows)} ready for rename review. Import replaces the session only. Save to this IDB separately."
-        elif self.reviewing:
-            title = f"Rename preview · {build}"
-            message = "Only unique, conflict-free matches can be renamed."
-        else:
-            title = f"{self.short(current.name) if current else 'No project saved in this IDB'} · {build} · {arch}"
-            message = (
-                "Saved in this IDB."
-                if self.saved
-                else "Session only. Closing this IDB clears the working copy."
-            )
+        source = self.key[1]
+        title, message = self.heading(current)
         self.title.setToolTip(f"{current.source} → {source}" if current else source)
         self.title.setText(title)
         self.note.setText(message)
-        self.empty.setVisible(home and not current)
-        self.choices.setVisible(home and not current)
+        self.empty.setVisible(empty)
+        self.choices.setVisible(empty)
         self.gap.setVisible(not populated)
-        if home and not current:
-            self.note.setText("Review matches before saving anything to this database.")
         for i, button in enumerate((self.from_db, self.from_json, self.table)):
-            if home and not current:
+            if empty:
                 if self.grid.indexOf(button) < 0:
                     self.grid.addWidget(button, i, 1)
             elif self.toolbar.indexOf(button) < 0:
@@ -7988,8 +8023,8 @@ class _ProjectPage:
         self.accept.setVisible(self.incoming is not None)
         for button in (self.script, self.apply, self.override):
             button.setVisible(self.reviewing)
-        if self.rows is self.displayed:
-            return
+
+    def render_rows(self, items):
         self.displayed = self.rows
         self.tree.clear()
         self.tree.setHeaderLabel("Proposed name" if self.reviewing else "Signature")
@@ -8152,14 +8187,14 @@ class _ProjectPage:
 
     def close(self, *_):
         self.closed = True
-        self.drop_hooks()
+        self.cache.drop_hooks()
         self.abort()
 
     def abort(self):
         if self.job is not None:
             self.token.set()
             self.scanning = False
-            self.job_snapshot = None
+            self.read = None
             self.job = self.complete = self.token = None
             self.outcome = ""
             self.timer.stop()
@@ -9524,7 +9559,7 @@ class SigMakerPlugin(idaapi.plugin_t):
         settings = self._settings_store.load()
         main = SigMakerDialog.shown()
         if main is not None:
-            main._content._project_page.set_cache_limit(settings.project_cache_mib)
+            main._content._project_page.cache.set_limit(settings.project_cache_mib)
         scope = settings.scope_to_segment
         if scope != previous_scope:
             for surface in (main, SigMakerSearchDialog.shown()):

@@ -111,7 +111,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_warm_snapshot_recomputes_overlap_and_names(self):
         sm = self.sm
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.hooks.hook.assert_not_called()
         with patch.object(sm, "_PROJECT_SNAPSHOT_SIZE", 2):
             self.assertEqual(self.resolve(), [(256,), (258,)])
@@ -119,7 +119,7 @@ class ProjectTests(unittest.TestCase):
             self.assertTrue(
                 all(
                     isinstance(b, bytes)
-                    for b in self.page.byte_snapshot.blocks.values()
+                    for b in self.page.cache.snapshot.blocks.values()
                 )
             )
             longer = sm._SignatureProject.from_table("fresh = AA ? CC DD")
@@ -135,7 +135,7 @@ class ProjectTests(unittest.TestCase):
             short = self.sm._SignatureProject.from_table("common = AA")
             self.assertEqual(self.resolve(short), [(256, 257)])
             self.assertEqual(self.read.call_count, 1)
-            self.assertIsNone(self.page.byte_snapshot)
+            self.assertIsNone(self.page.cache.snapshot)
             self.assertEqual(self.resolve(), [(), (258,)])
             self.assertEqual(self.read.call_count, 3)
 
@@ -165,20 +165,20 @@ class ProjectTests(unittest.TestCase):
 
     def test_hook_switch_and_close_discard_snapshot(self):
         self.resolve()
-        self.assertIsNotNone(self.page.byte_snapshot)
-        self.page.snapshot_hooks.byte_patched(256, 0xAA)
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNotNone(self.page.cache.snapshot)
+        self.page.cache.database_hooks.byte_patched(256, 0xAA)
+        self.assertIsNone(self.page.cache.snapshot)
         self.data[0] = 0
         self.assertEqual(self.resolve(), [(), (258,)])
-        self.page.undo_hooks.ev_ending_undo()
-        self.assertIsNone(self.page.byte_snapshot)
+        self.page.cache.undo_hooks.ev_ending_undo()
+        self.assertIsNone(self.page.cache.snapshot)
         self.resolve()
         self.path.return_value = "new.i64"
         self.page.open()
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.resolve()
-        self.page.snapshot_hooks.closebase()
-        self.assertIsNone(self.page.byte_snapshot)
+        self.page.cache.database_hooks.closebase()
+        self.assertIsNone(self.page.cache.snapshot)
         self.dialog.close()
         self.assertEqual(self.hooks.hook.call_count, self.hooks.unhook.call_count)
         self.assertEqual(
@@ -203,44 +203,44 @@ class ProjectTests(unittest.TestCase):
         with patch.object(self.sm.idaapi, "get_first_seg", return_value=segment):
             self.change_cache_limit(2)
             self.resolve()
-            snapshot = self.page.byte_snapshot
+            snapshot = self.page.cache.snapshot
             self.assertIsNotNone(snapshot)
             self.change_cache_limit(4)
-            self.assertIs(self.page.byte_snapshot, snapshot)
+            self.assertIs(self.page.cache.snapshot, snapshot)
             self.change_cache_limit(1)
-            self.assertIsNone(self.page.byte_snapshot)
+            self.assertIsNone(self.page.cache.snapshot)
             self.resolve()
-            self.assertIsNone(self.page.byte_snapshot)
+            self.assertIsNone(self.page.cache.snapshot)
 
     def test_limit_change_evicts_and_prevents_late_publication(self):
         self.resolve()
-        self.assertIsNotNone(self.page.byte_snapshot)
+        self.assertIsNotNone(self.page.cache.snapshot)
         self.page.refresh()
         self.change_cache_limit(0)
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.finish()
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.assertEqual(len(self.page.rows), 2)
         self.resolve()
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.change_cache_limit(256)
         self.resolve()
-        self.assertIsNotNone(self.page.byte_snapshot)
+        self.assertIsNotNone(self.page.cache.snapshot)
 
     def test_disabled_cache_streams_without_stale_results(self):
         self.change_cache_limit(0)
         self.resolve()
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.change_cache_limit(128)
         self.resolve()
         self.debugger.return_value = True
         self.data[0] = 0
         self.assertEqual(self.resolve(), [(), (258,)])
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.debugger.return_value = False
         self.revision.return_value = None
         self.resolve()
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.assertEqual(self.read.call_count, 4)
 
     def test_missing_undo_callback_disables_cache(self):
@@ -249,24 +249,24 @@ class ProjectTests(unittest.TestCase):
         self.data[0] = 0
         self.assertEqual(self.resolve(), [(), (258,)])
         self.assertEqual(self.read.call_count, 2)
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
 
     def test_failed_hook_disables_cache(self):
         self.undo_hooks.hook.return_value = False
         self.resolve()
         self.resolve()
         self.assertEqual(self.read.call_count, 2)
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.assertEqual(self.hooks.hook.call_count, self.hooks.unhook.call_count)
 
     def test_hook_during_warm_scan_blocks_publication(self):
         self.resolve()
         previous = self.page.rows
         self.page.refresh()
-        self.page.snapshot_hooks.byte_patched(256, 0xAA)
+        self.page.cache.database_hooks.byte_patched(256, 0xAA)
         self.finish()
         self.assertIs(self.page.rows, previous)
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
 
     def test_rename_and_script_preflight_always_read_fresh(self):
         for action in (self.page.apply, self.page.script):
@@ -274,7 +274,7 @@ class ProjectTests(unittest.TestCase):
                 self.resolve()
                 self.page.review.click()
                 self.finish()
-                self.assertIsNotNone(self.page.byte_snapshot)
+                self.assertIsNotNone(self.page.cache.snapshot)
                 with (
                     patch.object(
                         self.sm.idaapi, "get_bytes", return_value=bytes(4)
@@ -363,7 +363,7 @@ class ProjectTests(unittest.TestCase):
                 page.events_out.update.emit(page.token, None)
                 page.cancel.click()
                 self.assertIsNone(page.job)
-                self.assertIsNone(page.byte_snapshot)
+                self.assertIsNone(page.cache.snapshot)
                 self.assertIsNone(page.incoming)
                 page.preview(replacement)
             finally:
@@ -444,7 +444,7 @@ class ProjectTests(unittest.TestCase):
             self.page.preview(self.project)
             self.finish()
         self.assertIn("scan failed", self.page.note.text())
-        self.assertIsNone(self.page.byte_snapshot)
+        self.assertIsNone(self.page.cache.snapshot)
         self.assertIsNone(self.page.incoming)
         self.page.preview(self.project)
         self.finish()

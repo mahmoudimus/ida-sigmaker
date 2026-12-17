@@ -199,7 +199,9 @@ default binding.
 
 On **Create**, the main button uses the active selection first, then
 references for a data item or the cursor address for code. Use the arrow
-beside it or the SigMaker submenu in the disassembly view to choose a mode.
+beside it to run a different mode. Selecting a range defaults to **Entire
+selection**. The button repeats your chosen selection mode until the range
+changes.
 
 | Mode | What it generates |
 | --- | --- |
@@ -208,7 +210,16 @@ beside it or the SigMaker submenu in the disassembly view to choose a mode.
 | **From function entry** | A pattern starting at the function entry that grows until unique, without leaving the entry chunk. |
 | **Entire function** | A full-length pattern for each function chunk, even if a shorter prefix is unique. |
 | **From cross-references** | Signatures for instructions that reference the cursor address. |
-| **From selection** | A pattern covering the selected range. |
+| **Entire selection** | A pattern covering every selected byte, even if a shorter prefix is unique. |
+| **Shortest unique in selection** | A unique pattern anywhere within the range. The editor shows its offset from the selection start. |
+| **Unique from selection start** | A pattern that grows from the first selected byte until unique, staying inside the selection. |
+
+For **Entire selection** above 512 bytes, Create previews the first 128 bytes
+and leaves the clipboard unchanged. **Unchecked** means SigMaker has not
+searched for the pattern. Choose **Check uniqueness** to search for the full
+pattern, **Copy all** to copy it, or **Export…** to save it in the displayed
+format. IDA's **Copy selection as signature** command still targets the full
+range.
 
 For **Entire function**, place the cursor anywhere inside the function.
 If IDA defines a single chunk, SigMaker copies the pattern in your preferred
@@ -231,7 +242,7 @@ switches to one instruction per line. SigMaker remembers that choice.
 IDA supplies the instruction boundaries, including the ARM or Thumb mode at
 each address. Data and incomplete instructions appear as raw bytes.
 Long signatures wrap between instructions. **Previous** and **Next**
-page through large selections without changing which bytes are copied.
+page through long editable signatures without changing which bytes are copied.
 
 | Interaction | Result |
 | --- | --- |

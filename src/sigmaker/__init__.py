@@ -4386,6 +4386,9 @@ def _load_search_buffer(
         )
 
 
+_QUALIFIED_NAME = r"[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*"
+
+
 @dataclasses.dataclass(slots=True)
 class SignatureSearcher:
     """Parses a signature string and searches the DB for matches."""
@@ -4398,7 +4401,7 @@ class SignatureSearcher:
 
     _FENCE_RE: typing.ClassVar[re.Pattern[str]] = re.compile(r"^```")
     _NAMED_PATTERN_RE: typing.ClassVar[re.Pattern[str]] = re.compile(
-        r"^([A-Za-z_]\w*)\s*(?::=|=)\s*(.+)$"
+        rf"^({_QUALIFIED_NAME})\s*(?::=|=)\s*(.+)$"
     )
 
     @classmethod
@@ -4965,7 +4968,8 @@ class BatchSignatureSearcher:
 
 
 _PROJECT_MAX_BYTES = 4 * 1024 * 1024
-_PROJECT_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,254}")
+# Keep portable names independent of the destination IDB's rename rules.
+_PROJECT_NAME = re.compile(r"(?=.{1,255}\Z)" + _QUALIFIED_NAME, re.ASCII)
 
 
 def _project_context() -> tuple[str, str]:

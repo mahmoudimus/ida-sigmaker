@@ -64,6 +64,40 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sm._SignatureProject.from_bytes(b" " * (sm._PROJECT_MAX_BYTES + 1))
 
+    def test_qualified_names_follow_destination_rules(self):
+        name = "Game::Player::Tick"
+        project = sm._SignatureProject.from_table(f"{name} := AA BB")
+        rows = sm._resolve_project(project)
+        script = sm._project_script(project, rows, [0], False)
+
+        self.api.is_uname.return_value = False
+        restored = sm._SignatureProject.from_bytes(project.to_bytes())
+        self.assertEqual(restored.table(), f"{name} = AA BB")
+        blocked = sm._resolve_project(restored)[0]
+        self.assertEqual(blocked.reason, "Invalid name")
+        self.assertFalse(blocked.eligible(True))
+        with self.assertRaisesRegex(ValueError, "results changed"):
+            sm._apply_project_renames(project, rows, [0], False)
+        self.api.bin_search.side_effect = [(10, 0), (-1, 0)]
+        with patch.dict(sys.modules, idaapi=self.api), self.assertRaisesRegex(
+            RuntimeError, "Rename conflict"
+        ):
+            exec(script, {})
+        self.api.set_name.assert_not_called()
+
+        self.api.is_uname.return_value = True
+        sm._apply_project_renames(project, rows, [0], False)
+        self.api.set_name.assert_called_once_with(10, name, self.api.SN_CHECK | self.api.SN_NOWARN)
+
+    def test_qualified_name_limits(self):
+        name = "A::" + "b" * 252
+        project = sm._SignatureProject.from_table(f"{name} = AA")
+        self.assertEqual(project.entries[0].name, name)
+        for invalid in (name + "c", "::A", "A::", "A:::B", "A::::B", "A::2B"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                entry = sm._ProjectEntry(invalid, "AA")
+                sm.dataclasses.replace(project, entries=(entry,)).to_bytes()
+
     def test_reject_bad_table(self):
         for text in ("", "AA BB", "X = ? ?", "X = garbage", "x-y = AA", "X = AA\nBB"):
             with self.subTest(text=text), self.assertRaises(ValueError):

@@ -306,8 +306,10 @@ best exact run is very common can be substantially slower without SIMD.
 
 1. On **Create**, choose **Add to project…** to name the edited signature.
    Or open **Project → Named table…** and enter one line per signature,
-   such as `ParseHeader = 48 8B ? 90`. Use letters, digits and underscores
-   for names, starting with a letter or underscore.
+   such as `Game::Player::Tick = 48 8B ? 90`. Each part starts with an ASCII
+   letter or underscore and may also contain digits. The full name is limited
+   to 255 characters. Project preserves names on import and checks them against
+   the destination IDB’s naming rules before renaming.
 2. **Save to IDB** stores the working project in the open database.
    **Export JSON…** writes a portable copy without updating the IDB.
    Unsaved session changes disappear when you close the database.

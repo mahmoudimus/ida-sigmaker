@@ -393,13 +393,17 @@ def _load_installed_speedups() -> None:
                 break
 
 
-if not _Speedups.current().available:
-    with contextlib.suppress(Exception):
-        _load_speedups_sibling()
-if _ENGINE_ONLY and not _Speedups.current().available:
-    with contextlib.suppress(Exception):
-        _load_installed_speedups()
+def _initialize_speedups() -> None:
+    """Prefer a sibling extension before probing the installed wheel in engine mode."""
+    if not _Speedups.current().available:
+        with contextlib.suppress(Exception):
+            _load_speedups_sibling()
+    if _ENGINE_ONLY and not _Speedups.current().available:
+        with contextlib.suppress(Exception):
+            _load_installed_speedups()
 
+
+_initialize_speedups()
 SIMD_SPEEDUP_AVAILABLE = _Speedups.current().available
 
 

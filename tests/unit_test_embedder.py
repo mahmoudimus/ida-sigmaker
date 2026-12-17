@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import functools
 import inspect
+import os
 from pathlib import Path
 import sys
 import types
@@ -14,7 +15,11 @@ from unittest.mock import MagicMock, patch
 from tools.build_standalone import build_standalone
 
 
-standalone_source = functools.cache(build_standalone)
+@functools.cache
+def standalone_source():
+    """CI exercises the file it publishes. Local runs build from the checkout."""
+    artifact = os.environ.get("SIGMAKER_STANDALONE")
+    return Path(artifact).read_text(encoding="utf-8") if artifact else build_standalone()
 
 
 @contextlib.contextmanager

@@ -1,0 +1,48 @@
+name: Standalone SigMaker
+
+on:
+    workflow_call:
+        inputs:
+            ref:
+                description: Source ref for a tagged release, otherwise the CI commit
+                type: string
+        outputs:
+            sha256:
+                description: Digest of the tested plugin
+                value: ${{ jobs.build.outputs.sha256 }}
+
+permissions:
+    contents: read
+
+jobs:
+    build:
+        runs-on: ubuntu-24.04
+        outputs:
+            sha256: ${{ steps.verify.outputs.sha256 }}
+        steps:
+            - uses: actions/checkout@v5
+              with:
+                  ref: ${{ inputs.ref || github.sha }}
+                  persist-credentials: false
+
+            - name: Assemble and test the single-file plugin
+              id: verify
+              env:
+                  SIGMAKER_STANDALONE: dist/sigmaker.py
+              run: |
+                  if [ -f tools/build_standalone.py ]; then
+                    python3 tools/build_standalone.py "$SIGMAKER_STANDALONE"
+                    python3 -m unittest tests.unit_test_embedder -v
+                  else
+                    # Manual releases of historical tags predate the UI split.
+                    test ! -f src/sigmaker/_window.py
+                    install -D -m 644 src/sigmaker/__init__.py "$SIGMAKER_STANDALONE"
+                  fi
+                  python3 -m py_compile "$SIGMAKER_STANDALONE"
+                  echo "sha256=$(sha256sum "$SIGMAKER_STANDALONE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: sigmaker-standalone
+                  path: dist/sigmaker.py
+                  if-no-files-found: error

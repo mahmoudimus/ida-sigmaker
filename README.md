@@ -47,10 +47,15 @@ sigmaker's main value proposition is its cross-platform (Windows, macOS, Linux) 
 
 ### Quick Install
 
-1. Download `sigmaker.py` from the [latest release](https://github.com/mahmoudimus/ida-sigmaker/releases/latest).
+1. Download [`sigmaker.py`](https://github.com/mahmoudimus/ida-sigmaker/releases/latest/download/sigmaker.py) from the latest release.
 2. Copy it to your IDA Pro plugins directory.
 3. Optionally, run `pip install sigmaker` in IDA’s Python environment for SIMD speedups.
 4. Restart IDA Pro.
+
+For a development build, open the [CI run](https://github.com/mahmoudimus/ida-sigmaker/actions/workflows/python.yml)
+for the pull request or `main` commit you want. Download **sigmaker-standalone**
+under **Artifacts** and extract `sigmaker.py`. GitHub requires sign-in for CI
+downloads. Tagged releases attach the tested file directly.
 
 ### Build from source
 

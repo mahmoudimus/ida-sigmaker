@@ -22,6 +22,9 @@ permissions:
     contents: read
 
 jobs:
+    standalone:
+        uses: ./.github/workflows/standalone.yml
+
     hcli-lint:
         runs-on: ubuntu-24.04
         steps:

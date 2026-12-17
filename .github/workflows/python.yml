@@ -26,6 +26,55 @@ jobs:
     standalone:
         uses: ./.github/workflows/standalone.yml
 
+    downstream:
+        needs: standalone
+        runs-on: ubuntu-24.04
+        steps:
+            - uses: actions/checkout@v5
+              with:
+                  persist-credentials: false
+
+            - name: Check out ida-pro-mcp and its test fixtures
+              uses: actions/checkout@v5
+              with:
+                  repository: mrexodia/ida-pro-mcp
+                  ref: 127f4da7aaad8a5eceee98b28a82f7387d22cb4f
+                  path: downstream
+                  persist-credentials: false
+                  sparse-checkout-cone-mode: false
+                  sparse-checkout: |
+                      /src/ida_pro_mcp/
+                      /tests/crackme03.elf
+                      /tests/typed_fixture.elf
+
+            - uses: actions/download-artifact@v5
+              with:
+                  name: sigmaker-engine
+                  path: engine
+
+            - name: Verify the standalone engine
+              env:
+                  ENGINE_SHA256: ${{ needs.standalone.outputs.engine_sha256 }}
+              run: echo "$ENGINE_SHA256  engine/sigmaker_engine.py" | sha256sum --check
+
+            - name: Login to GHCR
+              uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GHCR_TOKEN }}
+
+            - name: Run ida-pro-mcp signature tests in IDALib
+              run: |
+                  docker run --rm --network none --workdir /tmp --entrypoint python3 \
+                    -e PYTHONPATH=/app/ida/python -e IDA_INSTALL_DIR=/app/ida \
+                    -v "$PWD/downstream/src:/upstream/src:ro" \
+                    -v "$PWD/downstream/tests:/upstream/tests:ro" \
+                    -v "$PWD/engine:/engine:ro" \
+                    -v "$PWD/tests/downstream_ida_pro_mcp.py:/compat.py:ro" \
+                    ghcr.io/mahmoudimus/idapro-linux:idapro-tests-9.2-py312@sha256:6a00bf3068eb1b062728e14968c642a0a4dff21f943fab784c242e1d9ae393cf \
+                    /compat.py /upstream /engine/sigmaker_engine.py
+
     hcli-lint:
         runs-on: ubuntu-24.04
         steps:

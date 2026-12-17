@@ -853,6 +853,14 @@ Projects that build on or embed the `sigmaker` library:
 
 Building something on top of `sigmaker`? Open a PR or an issue and I will add it here.
 
+The `downstream` CI job verifies the SHA-256 of the uploaded `sigmaker-engine`
+artifact, substitutes it for `_sigmaker.py` in a temporary copy of ida-pro-mcp,
+and runs upstream's `api_sigmaker` tests on two ELF fixtures under IDALib.
+To update the pin, change the ida-pro-mcp checkout `ref` in
+[`python.yml`](.github/workflows/python.yml) to the new full commit SHA and
+review the fixture names and expected test counts in
+[`downstream_ida_pro_mcp.py`](tests/downstream_ida_pro_mcp.py).
+
 ## Acknowledgements
 
 Thank you to [@A200K](https://github.com/A200K)'s [IDA-Pro-SigMaker](https://github.com/A200K/IDA-Pro-SigMaker) plugin, which served as inspiration and the basis for the initial port of this plugin. I would also like to acknowledge [@kweatherman](https://github.com/kweatherman)'s [sigmakerex](https://github.com/kweatherman/sigmakerex) as independent prior work within the SigMaker ecosystem. While the initial port did not draw from sigmakerex, members of the community later requested compatibility and feature parity with parts of its functionality (for example, see [issue #17](https://github.com/mahmoudimus/ida-sigmaker/issues/17)). As documented in [sigmakerex's README credits](https://github.com/kweatherman/sigmakerex#credits), there is a long history of SigMaker authors and contributors, and I would like to thank and acknowledge them as well:

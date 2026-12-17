@@ -47,6 +47,18 @@ jobs:
                       /tests/crackme03.elf
                       /tests/typed_fixture.elf
 
+            - name: Check out SigDrift batch scripts
+              uses: actions/checkout@v5
+              with:
+                  repository: koyzdev/sigdrift
+                  ref: a13575431f83a7a74e5024f44c42149b031fbff6
+                  path: sigdrift
+                  persist-credentials: false
+                  sparse-checkout-cone-mode: false
+                  sparse-checkout: |
+                      /sigdrift/analyze/siggen_batch.py
+                      /sigdrift/analyze/offsetgen_batch.py
+
             - uses: actions/download-artifact@v5
               with:
                   name: sigmaker-engine
@@ -64,16 +76,17 @@ jobs:
                   username: ${{ github.actor }}
                   password: ${{ secrets.GHCR_TOKEN }}
 
-            - name: Run ida-pro-mcp signature tests in IDALib
+            - name: Run ida-pro-mcp and SigDrift tests in IDALib
               run: |
                   docker run --rm --network none --workdir /tmp --entrypoint python3 \
                     -e PYTHONPATH=/app/ida/python -e IDA_INSTALL_DIR=/app/ida \
                     -v "$PWD/downstream/src:/upstream/src:ro" \
+                    -v "$PWD/sigdrift/sigdrift/analyze:/scripts:ro" \
                     -v "$PWD/downstream/tests:/upstream/tests:ro" \
                     -v "$PWD/engine:/engine:ro" \
                     -v "$PWD/tests/downstream_ida_pro_mcp.py:/compat.py:ro" \
                     ghcr.io/mahmoudimus/idapro-linux:idapro-tests-9.2-py312@sha256:6a00bf3068eb1b062728e14968c642a0a4dff21f943fab784c242e1d9ae393cf \
-                    /compat.py /upstream /engine/sigmaker_engine.py
+                    /compat.py /upstream /engine/sigmaker_engine.py /scripts
 
     hcli-lint:
         runs-on: ubuntu-24.04

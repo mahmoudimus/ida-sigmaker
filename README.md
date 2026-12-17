@@ -856,7 +856,11 @@ Building something on top of `sigmaker`? Open a PR or an issue and I will add it
 The `downstream` CI job verifies the SHA-256 of the uploaded `sigmaker-engine`
 artifact, substitutes it for `_sigmaker.py` in a temporary copy of ida-pro-mcp,
 and runs upstream's `api_sigmaker` tests on two ELF fixtures under IDALib.
-To update the pin, change the ida-pro-mcp checkout `ref` in
+The same job loads the engine as `sigmaker.py` in a temporary directory for
+[SigDrift](https://github.com/koyzdev/sigdrift). Its unmodified batch scripts
+exercise direct, xref and combined generation on both fixtures, plus offset
+capture and mismatch rejection on `crackme03.elf`.
+To update either pin, change the corresponding checkout `ref` in
 [`python.yml`](.github/workflows/python.yml) to the new full commit SHA and
 review the fixture names and expected test counts in
 [`downstream_ida_pro_mcp.py`](tests/downstream_ida_pro_mcp.py).

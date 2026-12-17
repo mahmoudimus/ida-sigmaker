@@ -5091,10 +5091,52 @@ def _project_snapshot(ea: int, end: int, tail: bytes, background: bool) -> bytes
     return b"".join(blocks)
 
 
+_PROJECT_CACHE_LIMIT = 128 * 1024 * 1024
+
+
+def _project_segments() -> typing.Iterator[tuple[int, int]]:
+    seg = idaapi.get_first_seg()
+    previous_end = None
+    while seg:
+        start, end = int(seg.start_ea), int(seg.end_ea)
+        if end <= start or (previous_end is not None and start < previous_end):
+            raise RuntimeError("Invalid IDA segment order")
+        yield start, end
+        previous_end = end
+        seg = idaapi.get_next_seg(start)
+
+
+@dataclasses.dataclass(slots=True)
+class _ProjectSnapshot:
+    """Raw segment bytes only. A cold job owns the blocks until it finishes."""
+
+    revision: int
+    layout: tuple[tuple[int, int], ...]
+    blocks: dict[int, bytes] = dataclasses.field(default_factory=dict)
+    complete: bool = False
+
+    def read(self, ea, end, tail):
+        if not self.complete:
+            block = _project_snapshot(ea, end, b"", True)
+            self.blocks[ea] = block
+            return tail + block
+
+        # Rebuild overlap for this pattern set. Group adjacent short reads
+        # from the cold pass to reduce Qt dispatches on subsequent scans.
+        parts = [tail, self.blocks[ea]]
+        limit = min(end, ea + _PROJECT_SNAPSHOT_SIZE)
+        ea += len(parts[-1])
+        while ea < limit and ea + len(self.blocks[ea]) <= limit:
+            parts.append(self.blocks[ea])
+            ea += len(parts[-1])
+        return b"".join(parts)
+
+
 def _project_resolution_steps(
     project: _SignatureProject,
     *,
     background: bool = False,
+    snapshot: _ProjectSnapshot | None = None,
     native: _SpeedupsModule | None = None,
 ) -> typing.Generator[str | _ProjectChunk, None, list[_ProjectRow]]:
     """Advance on the IDA main thread. Closing discards the partial plan."""
@@ -5112,16 +5154,16 @@ def _project_resolution_steps(
     active = list(scans.values())
     tail = b""
     previous_end = None
-    seg = idaapi.get_first_seg() if active else None
-    while seg and active:
-        start, end = int(seg.start_ea), int(seg.end_ea)
-        if end <= start or (previous_end is not None and start < previous_end):
-            raise RuntimeError("Invalid IDA segment order")
+    segments = snapshot.layout if snapshot else _project_segments()
+    for start, end in segments if active else ():
         if start != previous_end:
             tail = b""
         ea = start
         while ea < end:
-            data = _project_snapshot(ea, end, tail, background)
+            data = (
+                snapshot.read(ea, end, tail)
+                if snapshot else _project_snapshot(ea, end, tail, background)
+            )
             work = _ProjectChunk(data, ea, len(tail), active)
             if background:
                 # The caller must wait for the worker before resuming us.
@@ -5135,7 +5177,12 @@ def _project_resolution_steps(
             ea += len(data) - len(tail)
             tail = data[-carry:] if carry else b""
         previous_end = end
-        seg = idaapi.get_next_seg(start) if active else None
+        if not active:
+            break
+    if snapshot and not snapshot.complete:
+        snapshot.complete = sum(map(len, snapshot.blocks.values())) == sum(
+            end - start for start, end in snapshot.layout
+        )
 
     return (
         yield from _classify_project(
@@ -7446,6 +7493,9 @@ class _ProjectPage:
             self.receiver.receive, C.Qt.ConnectionType.QueuedConnection
         )
         self.job = self.token = None
+        self.byte_snapshot = self.job_snapshot = None
+        self.snapshot_hooks = self.undo_hooks = None
+        self.generation = 0
         self.scanning = False
         self.outcome = ""
         self.displayed = None
@@ -7570,6 +7620,7 @@ class _ProjectPage:
             if key == self.key:
                 return
             self.abort()
+            self.drop_hooks()
             self.key = key
             self.reviewing = self.saved = False
             self.incoming = self.project = None
@@ -7602,7 +7653,98 @@ class _ProjectPage:
         if counter is None:
             with contextlib.suppress(ImportError):
                 from ida_ida import inf_get_database_change_count as counter
-        return counter() if counter else None
+        try:
+            value = counter() if counter else None
+            return value if type(value) is int else None
+        except Exception:
+            return None
+
+    def invalidate(self):
+        self.byte_snapshot = None
+        self.generation += 1
+
+    def drop_hooks(self):
+        self.invalidate()
+        for hook in (self.snapshot_hooks, self.undo_hooks):
+            if hook is not None:
+                with contextlib.suppress(Exception):
+                    hook.unhook()
+        self.snapshot_hooks = self.undo_hooks = None
+
+    def watch_database(self):
+        if self.snapshot_hooks is not None:
+            return True
+        try:
+            from ida_idp import IDB_Hooks, IDP_Hooks
+
+            if not all(
+                callable(getattr(base, event, None))
+                for base, event in (
+                    (IDB_Hooks, "byte_patched"),
+                    (IDB_Hooks, "closebase"),
+                    (IDP_Hooks, "ev_replaying_undo"),
+                    (IDP_Hooks, "ev_ending_undo"),
+                )
+            ):
+                return False
+
+            page = self
+
+            class DatabaseHooks(IDB_Hooks):
+                def changed(self, *_):
+                    page.invalidate()
+
+                byte_patched = closebase = allsegs_moved = changed
+                segm_added = segm_deleted = segm_moved = changed
+                segm_start_changed = segm_end_changed = changed
+                segment_added = segment_deleted = segment_moved = changed
+                segment_start_changed = segment_end_changed = changed
+
+            class UndoHooks(IDP_Hooks):
+                def ev_replaying_undo(self, *_):
+                    page.invalidate()
+                    return 0
+
+                ev_ending_undo = ev_replaying_undo
+
+            self.snapshot_hooks = DatabaseHooks()
+            self.undo_hooks = UndoHooks()
+            if self.snapshot_hooks.hook() and self.undo_hooks.hook():
+                return True
+        except Exception:
+            pass
+        self.drop_hooks()
+        return False
+
+    @staticmethod
+    def static_database():
+        try:
+            return not idaapi.is_debugger_on()
+        except Exception:
+            return False
+
+    def prepare_snapshot(self, reuse):
+        # byte_patched alone misses put_bytes and revert_byte. The revision
+        # counter alone may be restored by undo or reused on IDB reopen.
+        if not (reuse and self.start_revision is not None
+                and self.static_database() and self.watch_database()):
+            self.byte_snapshot = None
+            return None
+        layout = tuple(_project_segments())
+        existing = self.byte_snapshot
+        if existing and existing.revision == self.start_revision and existing.layout == layout:
+            return existing
+        self.byte_snapshot = None
+        if sum(end - start for start, end in layout) <= _PROJECT_CACHE_LIMIT:
+            return _ProjectSnapshot(self.start_revision, layout)
+        return None
+
+    def unchanged(self):
+        return (
+            self.start_generation == self.generation
+            and self.start_revision == self.revision()
+            and (self.job_snapshot is None or self.static_database())
+        )
 
     def resolving(self, active):
         # Keep the previous table, filter and checked rows intact until publication.
@@ -7621,6 +7763,9 @@ class _ProjectPage:
             self.open()
             return
         self.start_revision = self.revision()
+        # Apply and script preflights (non-table jobs) always read live bytes.
+        self.job_snapshot = self.prepare_snapshot(table) if cached is None else None
+        self.start_generation = self.generation
         self.controls = [
             (control, control.isEnabled())
             for control in (
@@ -7657,7 +7802,7 @@ class _ProjectPage:
         rows = cached
         if rows is None:
             rows = yield from _project_resolution_steps(
-                project, background=True, native=native
+                project, background=True, native=native, snapshot=self.job_snapshot
             )
         if not table:
             return (rows,)
@@ -7684,7 +7829,8 @@ class _ProjectPage:
         if self.key != self.database():
             self.open()
             return
-        if self.start_revision != self.revision():
+        if not self.unchanged():
+            self.invalidate()
             raise ValueError("Database changed. Resolve and review again.")
         # Only preparation, classification and widget creation are batched
         # on the main thread. Worker completion drives the next IDA read.
@@ -7695,14 +7841,19 @@ class _ProjectPage:
             except StopIteration as done:
                 if self.job is not job:
                     return
+                snapshot = self.job_snapshot
                 if (
                     self.key != self.database()
-                    or self.start_revision != self.revision()
+                    or not self.unchanged()
+                    or snapshot and snapshot.layout != tuple(_project_segments())
                 ):
+                    self.invalidate()
                     raise ValueError("Database changed. Resolve and review again.")
                 complete = self.complete
                 self.abort()
                 complete(*done.value)
+                if snapshot and snapshot.complete and self.start_generation == self.generation:
+                    self.byte_snapshot = snapshot
                 return
             if self.job is not job:
                 return
@@ -7982,12 +8133,14 @@ class _ProjectPage:
 
     def close(self, *_):
         self.closed = True
+        self.drop_hooks()
         self.abort()
 
     def abort(self):
         if self.job is not None:
             self.token.set()
             self.scanning = False
+            self.job_snapshot = None
             self.job = self.complete = self.token = None
             self.outcome = ""
             self.timer.stop()

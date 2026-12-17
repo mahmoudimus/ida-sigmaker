@@ -82,6 +82,7 @@ def embedded(*, stripped=False, probe=False):
             "PyQt5",
             "PySide6",
             "ida_taskr",
+            "ida_idp",
             "ida_netnode",
             "idapro",
             "ida_loader",

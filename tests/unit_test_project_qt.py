@@ -1,10 +1,11 @@
 """Offscreen Project interaction checks with a simulated IDA database."""
 
+import sys
 import threading
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests import unit_test_qt as qt
 
@@ -43,11 +44,36 @@ class ProjectTests(unittest.TestCase):
         self.revision = stack.enter_context(
             patch.object(sm.idaapi, "inf_get_database_change_count", return_value=1)
         )
-        data = bytes.fromhex("AA BB CC DD")
+
+        class IDBHooks:
+            hook = Mock(return_value=True)
+            unhook = Mock(return_value=True)
+            byte_patched = Mock()
+            closebase = Mock()
+
+        class IDPHooks:
+            hook = Mock(return_value=True)
+            unhook = Mock(return_value=True)
+            ev_replaying_undo = Mock(return_value=0)
+            ev_ending_undo = Mock(return_value=0)
+
+        self.hooks = IDBHooks
+        self.undo_hooks = IDPHooks
+        stack.enter_context(
+            patch.dict(
+                sys.modules,
+                ida_idp=SimpleNamespace(IDB_Hooks=IDBHooks, IDP_Hooks=IDPHooks),
+            )
+        )
+        self.debugger = stack.enter_context(
+            patch.object(sm.idaapi, "is_debugger_on", return_value=False)
+        )
+        self.data = data = bytearray.fromhex("AA BB CC DD")
+        self.read = Mock(side_effect=lambda ea, size: data[ea - 256 : ea - 256 + size])
         for name, value in {
             "get_first_seg": lambda: SimpleNamespace(start_ea=256, end_ea=260),
             "get_next_seg": lambda ea: None,
-            "get_bytes": lambda ea, size: data[ea - 256 : ea - 256 + size],
+            "get_bytes": self.read,
             "get_full_flags": lambda ea: ea,
             "is_mapped": lambda ea: True,
             "is_tail": lambda flags: False,
@@ -58,6 +84,11 @@ class ProjectTests(unittest.TestCase):
         }.items():
             stack.enter_context(patch.object(sm.idaapi, name, value))
         qt.QtTests.setUp(self)
+        # Dispose the dialog and its hooked receiver on the GUI thread before
+        # restoring the mock IDA modules or constructing the next window.
+        core = self.ui._qt[2]
+        stack.callback(self.app.sendPostedEvents, None, core.QEvent.Type.DeferredDelete)
+        stack.callback(self.dialog.deleteLater)
         self.load.assert_not_called()
         self.ui._tabs.setCurrentIndex(2)
         self.page = self.ui._project_page
@@ -71,6 +102,149 @@ class ProjectTests(unittest.TestCase):
 
     def finish(self):
         self.wait_until(lambda: self.page.job is None and self.page.stop is None)
+
+    def resolve(self, project=None):
+        self.page.set_project(project or self.project)
+        self.finish()
+        self.assertIs(self.page.project, project or self.project, self.page.note.text())
+        return [row.matches for row in self.page.rows]
+
+    def test_warm_snapshot_recomputes_overlap_and_names(self):
+        sm = self.sm
+        self.assertIsNone(self.page.byte_snapshot)
+        self.hooks.hook.assert_not_called()
+        with patch.object(sm, "_PROJECT_SNAPSHOT_SIZE", 2):
+            self.assertEqual(self.resolve(), [(256,), (258,)])
+            self.assertEqual(self.read.call_count, 2)
+            self.assertTrue(
+                all(
+                    isinstance(b, bytes)
+                    for b in self.page.byte_snapshot.blocks.values()
+                )
+            )
+            longer = sm._SignatureProject.from_table("fresh = AA ? CC DD")
+            with patch.object(sm.idaapi, "get_name", return_value="fresh"):
+                self.assertEqual(self.resolve(longer), [(256,)])
+                self.assertEqual(self.page.rows[0].reason, "Already named")
+        self.assertEqual(self.read.call_count, 2)
+        self.hooks.hook.assert_called_once()
+
+    def test_early_ambiguity_does_not_publish_partial_snapshot(self):
+        self.data[:2] = b"\xaa\xaa"
+        with patch.object(self.sm, "_PROJECT_SNAPSHOT_SIZE", 2):
+            short = self.sm._SignatureProject.from_table("common = AA")
+            self.assertEqual(self.resolve(short), [(256, 257)])
+            self.assertEqual(self.read.call_count, 1)
+            self.assertIsNone(self.page.byte_snapshot)
+            self.assertEqual(self.resolve(), [(), (258,)])
+            self.assertEqual(self.read.call_count, 3)
+
+    def test_counter_and_segment_changes_reject_old_bytes(self):
+        self.resolve()
+        self.data[0] = 0
+        self.revision.return_value += 1
+        self.assertEqual(self.resolve(), [(), (258,)])
+        self.assertEqual(self.read.call_count, 2)
+        # The second segment now starts after a gap, without a counter bump.
+        sm = self.sm
+        part = SimpleNamespace(start_ea=259, end_ea=260)
+        with (
+            patch.object(
+                sm.idaapi,
+                "get_first_seg",
+                return_value=SimpleNamespace(start_ea=256, end_ea=258),
+            ),
+            patch.object(
+                sm.idaapi, "get_next_seg", lambda ea: part if ea == 256 else None
+            ),
+        ):
+            self.assertEqual(self.resolve(), [(), ()])
+            reads = self.read.call_count
+            self.assertEqual(self.resolve(), [(), ()])
+            self.assertEqual(self.read.call_count, reads)
+
+    def test_hook_switch_and_close_discard_snapshot(self):
+        self.resolve()
+        self.assertIsNotNone(self.page.byte_snapshot)
+        self.page.snapshot_hooks.byte_patched(256, 0xAA)
+        self.assertIsNone(self.page.byte_snapshot)
+        self.data[0] = 0
+        self.assertEqual(self.resolve(), [(), (258,)])
+        self.page.undo_hooks.ev_ending_undo()
+        self.assertIsNone(self.page.byte_snapshot)
+        self.resolve()
+        self.path.return_value = "new.i64"
+        self.page.open()
+        self.assertIsNone(self.page.byte_snapshot)
+        self.resolve()
+        self.page.snapshot_hooks.closebase()
+        self.assertIsNone(self.page.byte_snapshot)
+        self.dialog.close()
+        self.assertEqual(self.hooks.hook.call_count, self.hooks.unhook.call_count)
+        self.assertEqual(
+            self.undo_hooks.hook.call_count, self.undo_hooks.unhook.call_count
+        )
+
+    def test_disabled_cache_streams_without_stale_results(self):
+        with patch.object(self.sm, "_PROJECT_CACHE_LIMIT", 3):
+            self.resolve()
+            self.assertIsNone(self.page.byte_snapshot)
+        self.resolve()
+        self.debugger.return_value = True
+        self.data[0] = 0
+        self.assertEqual(self.resolve(), [(), (258,)])
+        self.assertIsNone(self.page.byte_snapshot)
+        self.debugger.return_value = False
+        self.revision.return_value = None
+        self.resolve()
+        self.assertIsNone(self.page.byte_snapshot)
+        self.assertEqual(self.read.call_count, 4)
+
+    def test_missing_undo_callback_disables_cache(self):
+        del self.undo_hooks.ev_ending_undo
+        self.resolve()
+        self.data[0] = 0
+        self.assertEqual(self.resolve(), [(), (258,)])
+        self.assertEqual(self.read.call_count, 2)
+        self.assertIsNone(self.page.byte_snapshot)
+
+    def test_failed_hook_disables_cache(self):
+        self.undo_hooks.hook.return_value = False
+        self.resolve()
+        self.resolve()
+        self.assertEqual(self.read.call_count, 2)
+        self.assertIsNone(self.page.byte_snapshot)
+        self.assertEqual(self.hooks.hook.call_count, self.hooks.unhook.call_count)
+
+    def test_hook_during_warm_scan_blocks_publication(self):
+        self.resolve()
+        previous = self.page.rows
+        self.page.refresh()
+        self.page.snapshot_hooks.byte_patched(256, 0xAA)
+        self.finish()
+        self.assertIs(self.page.rows, previous)
+        self.assertIsNone(self.page.byte_snapshot)
+
+    def test_rename_and_script_preflight_always_read_fresh(self):
+        for action in (self.page.apply, self.page.script):
+            with self.subTest(action=action.text()):
+                self.resolve()
+                self.page.review.click()
+                self.finish()
+                self.assertIsNotNone(self.page.byte_snapshot)
+                with (
+                    patch.object(
+                        self.sm.idaapi, "get_bytes", return_value=bytes(4)
+                    ) as read,
+                    patch.object(self.sm.idaapi, "set_name") as rename,
+                    patch.object(self.ui._qt[0].QDialog, "exec") as dialog,
+                ):
+                    action.click()
+                    self.finish()
+                    read.assert_called()
+                    rename.assert_not_called()
+                    dialog.assert_not_called()
+                    self.assertIn("changed", self.page.note.text())
 
     def test_worker_only_scans_snapshots(self):
         sm, page = self.sm, self.page
@@ -146,6 +320,7 @@ class ProjectTests(unittest.TestCase):
                 page.events_out.update.emit(page.token, None)
                 page.cancel.click()
                 self.assertIsNone(page.job)
+                self.assertIsNone(page.byte_snapshot)
                 self.assertIsNone(page.incoming)
                 page.preview(replacement)
             finally:
@@ -226,6 +401,7 @@ class ProjectTests(unittest.TestCase):
             self.page.preview(self.project)
             self.finish()
         self.assertIn("scan failed", self.page.note.text())
+        self.assertIsNone(self.page.byte_snapshot)
         self.assertIsNone(self.page.incoming)
         self.page.preview(self.project)
         self.finish()

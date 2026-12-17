@@ -97,6 +97,57 @@ class ProjectTests(unittest.TestCase):
         self.api.is_tail.return_value = True
         self.assertFalse(sm._resolve_project(self.project)[0].eligible(True))
 
+    def test_invalid_selection(self):
+        self.api.get_name.side_effect = lambda ea: "Alpha" if ea == 10 else ""
+        rows = sm._resolve_project(self.project)
+        self.assertEqual(rows[0].reason, "Already named")
+        for indices in ([], [1, 1], [True], [-1], [2]):
+            with self.subTest(indices=indices), self.assertRaisesRegex(
+                ValueError, "Select eligible"
+            ):
+                sm._apply_project_renames(self.project, rows, indices, False)
+        with self.assertRaisesRegex(ValueError, "blocked renames"):
+            sm._apply_project_renames(self.project, rows, [1, 0], True)
+        self.api.set_name.assert_not_called()
+
+    def test_empty_project_and_search_error(self):
+        empty = sm.dataclasses.replace(self.project, entries=())
+        self.assertEqual(sm._resolve_project(empty), [])
+        sm.SignatureSearcher.find_all.assert_not_called()
+        sm.SignatureSearcher.find_all.side_effect = [ValueError("Bad pattern"), []]
+        invalid, missing = sm._resolve_project(self.project)
+        self.assertEqual((invalid.status, invalid.reason), ("Invalid", "Bad pattern"))
+        self.assertFalse(invalid.eligible(True))
+        self.assertEqual(missing.status, "Missing")
+
+    def test_invalid_names_block_override(self):
+        project = sm.dataclasses.replace(
+            self.project,
+            entries=(sm._ProjectEntry("bad-name", "AA BB"), self.project.entries[1]),
+        )
+        self.api.is_uname.return_value = False
+        for row in sm._resolve_project(project):
+            self.assertEqual(row.reason, "Invalid name")
+            self.assertFalse(row.eligible(True))
+        self.api.is_uname.assert_called_once_with("Beta")
+
+    def test_ida_rejection_reports_partial_rename(self):
+        rows = sm._resolve_project(self.project)
+        self.api.set_name.side_effect = [True, False]
+        self.assertEqual(
+            sm._apply_project_renames(self.project, rows, [0, 1], False),
+            "Renamed 1 of 2. IDA rejected Beta at 0x14.",
+        )
+
+    def test_script_requires_input_digest(self):
+        for digest in (None, bytes(15)):
+            self.api.retrieve_input_file_md5.return_value = digest
+            rows = sm._resolve_project(self.project)
+            with self.subTest(digest=digest), self.assertRaisesRegex(
+                ValueError, "Cannot identify target input file"
+            ):
+                sm._project_script(self.project, rows, [0], False)
+
     def test_stale_plan_stops_before_writing(self):
         rows = sm._resolve_project(self.project)
         self.hits["CC DD"] = [21]
@@ -152,14 +203,60 @@ class ProjectTests(unittest.TestCase):
 
         self.api.get_bytes.side_effect = read
 
-    def resolve_steps(self, project):
-        steps = sm._project_resolution_steps(project)
+    def resolve_steps(self, project, **kwargs):
+        steps = sm._project_resolution_steps(project, **kwargs)
         self.progress = []
         while True:
             try:
-                self.progress.append(next(steps))
+                step = next(steps)
             except StopIteration as end:
                 return end.value
+            self.progress.append(step)
+            if isinstance(step, sm._ProjectChunk):
+                self.progress.extend(step.scan())
+
+    def test_invalid_segment_order(self):
+        for parts in (((10, b""),), ((10, b"abc"), (12, b"d"))):
+            self.segments(*parts)
+            with self.subTest(parts=parts), self.assertRaisesRegex(
+                RuntimeError, "Invalid IDA segment order"
+            ):
+                self.resolve_steps(self.project)
+        self.api.get_name.assert_not_called()
+
+    def test_background_snapshot_rebuilds_overlap_without_rereading(self):
+        self.segments((10, bytes.fromhex("00 AA BB CC DD 00")))
+        snapshot = sm._ProjectSnapshot(1, ((10, 16),))
+        self.assertFalse(snapshot.fits(0))
+        self.assertFalse(snapshot.fits(5))
+        self.assertTrue(snapshot.fits(6))
+        with patch.object(sm, "_PROJECT_SNAPSHOT_SIZE", 2):
+            rows = self.resolve_steps(self.project, snapshot=snapshot, background=True)
+        self.assertEqual([r.matches for r in rows], [(11,), (13,)])
+        self.assertTrue(snapshot.complete)
+        self.api.get_bytes.reset_mock()
+        wide = sm._SignatureProject.from_table("Wide = AA BB CC DD")
+        with patch.object(sm, "_PROJECT_SNAPSHOT_SIZE", 5):
+            rows = self.resolve_steps(wide, snapshot=snapshot, background=True)
+        self.assertEqual(rows[0].matches, (11,))
+        self.assertEqual(
+            [s.address for s in self.progress if isinstance(s, sm._ProjectChunk)],
+            [10, 14],
+        )
+        self.api.get_bytes.assert_not_called()
+
+    def test_native_overlapping_hits_leave_snapshot_incomplete(self):
+        native = sm._Speedups.current().module or MagicMock(
+            Signature=bytes.fromhex, scan_bytes=lambda data, sig: bytes(data).find(sig)
+        )
+        self.segments((10, bytes.fromhex("00 AA AA AA FF")))
+        snapshot = sm._ProjectSnapshot(1, ((10, 15),))
+        project = sm._SignatureProject.from_table("Repeat = AA AA")
+        with patch.object(sm, "_PROJECT_SNAPSHOT_SIZE", 2):
+            rows = self.resolve_steps(project, snapshot=snapshot, native=native)
+        self.assertEqual(rows[0].matches, (11, 12))
+        self.assertFalse(snapshot.complete)
+        self.assertEqual(self.api.get_bytes.call_count, 2)
 
     def test_snapshot_batches_reads_until_size_or_deadline(self):
         self.segments((10, b"abcdefgh"))

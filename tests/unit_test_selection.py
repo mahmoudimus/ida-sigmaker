@@ -54,15 +54,18 @@ class SelectionTests(unittest.TestCase):
         self.plugin._action_shortest_selection()
         self.check_result(5, 5)
 
-    @unittest.skipUnless(sm._Speedups.current().available, "SIMD not built")
-    def test_indexed_selection(self):
-        self.speedups.return_value = self.native
-        self.find.side_effect = self.real_find
+    def setup_segment(self):
         self.ida.get_first_seg.return_value = MagicMock(start_ea=0, end_ea=len(self.data))
         self.ida.get_next_seg.return_value = None
         self.ida.get_imagebase.return_value = 0
         self.ida.retrieve_input_file_size.return_value = len(self.data)
         self.ida.inf_get_min_ea.return_value = 0
+
+    @unittest.skipUnless(sm._Speedups.current().available, "SIMD not built")
+    def test_indexed_selection(self):
+        self.speedups.return_value = self.native
+        self.find.side_effect = self.real_find
+        self.setup_segment()
         self.plugin._action_shortest_selection()
         self.check_result(5, 5)
         self.surface.reset_mock()
@@ -98,6 +101,44 @@ class SelectionTests(unittest.TestCase):
         self.plugin._action_shortest_selection()
         self.surface.show_signature_result.assert_not_called()
         self.ida.msg.assert_called_with("Operation canceled by user\n")
+
+    def test_cancel_while_decoding_data(self):
+        self.ida.is_code.return_value = False
+        self.cancel.return_value = True
+        self.plugin._action_shortest_selection()
+        self.find.assert_not_called()
+        self.surface.show_signature_result.assert_not_called()
+        self.ida.msg.assert_called_with("Operation canceled by user\n")
+
+    def test_indexed_recheck_publishes_only_unique_match_at_origin(self):
+        self.data = b"abcdefghij"
+        self.speedups.return_value.available = True
+        self.speedups.return_value.module.build_byte_index.return_value = ([], [])
+        self.setup_segment()
+        self.find.side_effect = [[sm.Match(5)], [sm.Match(0)]]
+        with patch.object(sm, "_seed_via_index", return_value=([0], 1)):
+            self.plugin._action_selection_start()
+            self.ida.msg.assert_called_with(
+                "Error: Could not verify a unique match at the selected address\n"
+            )
+            self.display.assert_not_called()
+            self.surface.show_signature_result.assert_not_called()
+
+            self.plugin._action_selection_start()
+            self.display.assert_called_once()
+            self.check_result(0, 5)
+
+    def test_length_limit_applies_after_trimming(self):
+        self.plugin._settings_store.load.return_value.max_single_signature_length = 4
+        for prefix, scans in ((5, 0), (4, 1)):
+            with self.subTest(prefix=prefix):
+                self.find.reset_mock()
+                decoded = [sm._DecodedInstruction(0, 5, self.data[:5], prefix, 5 - prefix)]
+                with patch.object(sm, "_decode_function_for_anchors", return_value=decoded):
+                    self.plugin._action_shortest_selection()
+                self.assertEqual(self.find.call_count, scans)
+                self.ida.msg.assert_called_with("Error: No unique signature within selection\n")
+                self.surface.show_signature_result.assert_not_called()
 
     def test_wrong_match(self):
         self.find.side_effect = lambda *a, **kw: [sm.Match(99)]

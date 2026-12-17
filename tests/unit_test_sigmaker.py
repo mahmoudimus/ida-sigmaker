@@ -9328,6 +9328,14 @@ class TestSigMakerSettings(CoveredUnitTest):
             restored = sigmaker.SigMakerSettings.from_json(garbage)
             self.assertEqual(restored, sigmaker.SigMakerSettings())
 
+    def test_from_json_constructor_rejection_restores_defaults(self):
+        @dataclasses.dataclass
+        class SettingsWithDerivedField(sigmaker.SigMakerSettings):
+            derived: int = dataclasses.field(default=0, init=False)
+
+        restored = SettingsWithDerivedField.from_json('{"derived": 9, "print_top_x": 3}')
+        self.assertEqual(restored, SettingsWithDerivedField())
+
     def test_from_json_unknown_format_value_falls_back_to_default(self):
         restored = sigmaker.SigMakerSettings.from_json(
             '{"preferred_format": "definitely-not-a-format"}'
@@ -9485,6 +9493,12 @@ class TestFunctionPatterns(CoveredUnitTest):
             results, _ = surface.return_value.show_function_chunks.call_args.args
             self.assertEqual(len(results), 1)
             self.assertEqual(len(results[0].signature), 2)
+
+    def test_chunk_iterator_failure_reports_enumeration_error(self):
+        self.api.func_tail_iterator_t.side_effect = RuntimeError("iterator unavailable")
+        with self.assertRaisesRegex(sigmaker.Unexpected, "Cannot enumerate function chunks"):
+            sigmaker._function_signatures(self.fn, self.cfg)
+        self.api.get_bytes.assert_not_called()
 
     def test_invalid_or_incomplete_enumeration(self):
         for other in [(33, 36), (10, 12), (44, 44), (8, 4)]:

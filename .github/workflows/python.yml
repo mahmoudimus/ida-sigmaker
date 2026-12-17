@@ -12,6 +12,7 @@ on:
             - ready_for_review
         branches:
             - "main"
+            - "diff/**"
 
 # cancel previous workflow jobs for PRs
 concurrency:
@@ -150,6 +151,15 @@ jobs:
                   timeout 300s docker compose run --rm --entrypoint bash ${{ matrix.service }} -c "
                       ulimit -v 2097152
                       set -e
+                      python tools/build_standalone.py
+                      python - <<'PY'
+                  import idapro
+                  import sys
+                  sys.path.insert(0, '/work/dist')
+                  import sigmaker_engine as engine
+                  sig = engine.Signature([engine.SignatureByte(0xAA, False)])
+                  assert format(sig, 'ida') == 'AA'
+                  PY
                       pip install coverage tomli
                       coverage run --branch --source=src --data-file=.coverage.unit -m unittest tests.unit_test_sigmaker tests.unit_test_packaging tests.unit_test_project tests.unit_test_project_storage tests.unit_test_embedder tests.unit_test_selection -v
                       python -m unittest tests.integration_test_sigmaker -v

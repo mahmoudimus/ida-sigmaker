@@ -13,6 +13,7 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 ### Added
 
+- Embed signature generation, search and profiling in IDAPython or IDALib scripts with `sigmaker_engine.py`. Releases and CI provide the engine separately from the `sigmaker.py` plugin. The default source build produces both files.
 - Create can find the shortest unique pattern within a selection or start at its first byte. **Entire selection** remains the default for each new range.
 - For selections over 512 bytes, **Entire selection** in Create previews 128 bytes and waits for you to copy, export or check the full pattern.
 - Choose **From function entry** or **Entire function** on Create. For split functions, **Entire function** generates a separate editable signature for each chunk.

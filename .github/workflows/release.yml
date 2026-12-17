@@ -84,10 +84,21 @@ jobs:
                   name: sigmaker-standalone
                   path: dist
 
-            - name: Verify the tested plugin before publishing
+            - uses: actions/download-artifact@v5
+              if: needs.standalone.outputs.engine_sha256 != ''
+              with:
+                  name: sigmaker-engine
+                  path: dist
+
+            - name: Verify the tested artifacts before publishing
               env:
                   SHA256: ${{ needs.standalone.outputs.sha256 }}
-              run: echo "$SHA256  dist/sigmaker.py" | sha256sum --check
+                  ENGINE_SHA256: ${{ needs.standalone.outputs.engine_sha256 }}
+              run: |
+                  echo "$SHA256  dist/sigmaker.py" | sha256sum --check
+                  if [ -n "$ENGINE_SHA256" ]; then
+                    echo "$ENGINE_SHA256  dist/sigmaker_engine.py" | sha256sum --check
+                  fi
 
             - name: Read changelog section
               id: changelog
@@ -124,6 +135,10 @@ jobs:
                     echo ""
                     echo "The release source archive is also installable through Hex-Rays HCLI."
                     echo ""
+                    if [ -f dist/sigmaker_engine.py ]; then
+                      echo "For scripting, place \`sigmaker_engine.py\` alongside your script, outside the plugins directory."
+                      echo ""
+                    fi
                     echo "## License"
                     echo "See the repository for license information."
                   } > release_body.md
@@ -131,7 +146,9 @@ jobs:
             - name: Publish GitHub release
               uses: softprops/action-gh-release@v2
               with:
-                  files: dist/sigmaker.py
+                  files: |
+                      dist/sigmaker.py
+                      ${{ needs.standalone.outputs.engine_sha256 && 'dist/sigmaker_engine.py' || '' }}
                   fail_on_unmatched_files: true
                   tag_name: ${{ needs.prepare.outputs.tag }}
                   name: ${{ needs.prepare.outputs.tag }}

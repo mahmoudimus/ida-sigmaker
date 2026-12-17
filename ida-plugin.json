@@ -3,7 +3,7 @@
     "IDAMetadataDescriptorVersion": 1,
     "plugin": {
         "name": "SigMaker",
-        "entryPoint": "src/sigmaker/__init__.py",
+        "entryPoint": "plugin.py",
         "version": "1.17.2",
         "idaVersions": [
             "9.0",

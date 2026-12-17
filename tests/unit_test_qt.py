@@ -4,8 +4,11 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+
+from tools.build_standalone import build_standalone
 
 try:
     from PySide6.QtCore import Qt
@@ -26,11 +29,19 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "requires PySide6 or PyQt5")
 class QtTests(unittest.TestCase):
+    standalone = False
+
     @classmethod
     def setUpClass(cls):
         with patch.dict(os.environ, QT_QPA_PLATFORM="offscreen"):
             cls.app = QApplication.instance() or QApplication([])
-        source = Path(__file__).resolve().parents[1] / "src/sigmaker/__init__.py"
+        if cls.standalone:
+            tmp = tempfile.TemporaryDirectory()
+            cls.addClassCleanup(tmp.cleanup)
+            source = Path(tmp.name) / "sigmaker.py"
+            source.write_text(build_standalone(), encoding="utf-8")
+        else:
+            source = Path(__file__).resolve().parents[1] / "src/sigmaker/__init__.py"
         spec = importlib.util.spec_from_file_location("qt_sigmaker", source)
         cls.sm = importlib.util.module_from_spec(spec)
         mocks = {
@@ -330,6 +341,10 @@ class QtTests(unittest.TestCase):
             sm.idaapi.jumpto.assert_called_once_with(0x1020)
         ui._tabs.setCurrentIndex(0)
         self.assertEqual(ui._result_tree.topLevelItem(0).text(1), "48 8B 01")
+
+
+class StandaloneQtTests(QtTests):
+    standalone = True
 
 
 if __name__ == "__main__":

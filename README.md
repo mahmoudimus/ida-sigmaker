@@ -14,7 +14,7 @@ Background reading on [mahmoudimus.com](https://mahmoudimus.com):
 
 - [Installation](#installation)
   - [Quick Install](#quick-install)
-  - [From Releases](#from-releases)
+  - [Build from source](#build-from-source)
   - [Install with hcli](#install-with-hcli)
   - [Need to find your plugin directory?](#need-to-find-your-plugin-directory)
   - [Where and what is my default user directory?](#where-and-what-is-my-default-user-directory)
@@ -47,19 +47,23 @@ sigmaker's main value proposition is its cross-platform (Windows, macOS, Linux) 
 
 ### Quick Install
 
-- Copy [`src/sigmaker/__init__.py`](./src/sigmaker/__init__.py) into the /plugins/ folder to the plugin directory!
-- Rename it to `sigmaker.py`
-- *OPTIONALLY*, if you would like `SIMD` speedups, just `pip install sigmaker`
-- Restart IDA Pro.
+1. Download `sigmaker.py` from the [latest release](https://github.com/mahmoudimus/ida-sigmaker/releases/latest).
+2. Copy it to your IDA Pro plugins directory.
+3. Optionally, run `pip install sigmaker` in IDA’s Python environment for SIMD speedups.
+4. Restart IDA Pro.
 
-### From Releases
+### Build from source
 
-- Download the latest conveniently renamed `sigmaker.py` release from the [Releases page](https://github.com/mahmoudimus/ida-sigmaker/releases)
-- Copy it to your IDA Pro plugins directory
-- *OPTIONALLY*, if you would like `SIMD` speedups, just `pip install sigmaker`
-- Restart IDA Pro
+Run this command from the repository root with Python 3.10 or newer.
 
-That's it!
+```bash
+python tools/build_standalone.py
+```
+
+Copy the resulting `dist/sigmaker.py` to your IDA Pro plugins directory and
+restart IDA. To choose another output path, pass it as an argument, for example
+`python tools/build_standalone.py build/sigmaker.py`. The builder uses only the
+standard library. Copying `src/sigmaker/__init__.py` alone leaves out the UI modules.
 
 ### Install with hcli
 
@@ -541,6 +545,10 @@ address.
 
 #### GUI and headless embedding
 
+For a single vendored file, use the release asset or [build it from source](#build-from-source).
+The standalone file keeps the engine before `class Profiler:` for hosts that
+strip the UI. A normal `import sigmaker` uses the package modules directly.
+
 `SignatureSearcher` and `BatchSignatureSearcher` select their default services
 once from the host:
 
@@ -818,6 +826,12 @@ non-blocking, while the local 90% CI gate remains authoritative.
 3. Make your changes
 4. Test thoroughly
 5. Submit a pull request
+
+Edit the Python package under `src/sigmaker/`. The floating window lives in
+`_window.py`, the signature editor in `_editor.py`, and Project controls in
+`_project_ui.py`. HCLI uses `plugin.py` to load the local package. Releases
+assemble the same sources into `sigmaker.py`. Regenerate this file after
+changing the package if you test a manual installation.
 
 The version lives in one place, `__version__` in `src/sigmaker/__init__.py`. To keep `ida-plugin.json` in step with it automatically, enable the repo's git hook once per clone:
 

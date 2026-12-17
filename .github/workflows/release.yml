@@ -63,7 +63,13 @@ jobs:
 
             - name: Create standalone sigmaker.py
               if: ${{ steps.guard.outputs.already == 'false' }}
-              run: cp src/sigmaker/__init__.py sigmaker.py
+              run: |
+                  if [ -f tools/build_standalone.py ]; then
+                    python3 tools/build_standalone.py sigmaker.py
+                  else
+                    # Historical tags were already single-file plugins.
+                    cp src/sigmaker/__init__.py sigmaker.py
+                  fi
 
             - name: Read changelog section
               id: changelog

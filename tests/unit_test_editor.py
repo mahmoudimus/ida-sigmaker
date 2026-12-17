@@ -56,7 +56,7 @@ class EditorTests(unittest.TestCase):
             )
             for i in (0, 3)
         ]
-        stub = patch.object(sm, "_instruction_groups", return_value=groups)
+        stub = patch.object(sm._editor, "_instruction_groups", return_value=groups)
         stub.start()
         self.addCleanup(stub.stop)
         self.result = sm.GeneratedSignature(
@@ -178,7 +178,7 @@ class EditorTests(unittest.TestCase):
             )
             for i in range(0, 240, 3)
         ]
-        with patch.object(sm, "_instruction_groups", return_value=groups):
+        with patch.object(sm._editor, "_instruction_groups", return_value=groups):
             e.load(
                 sm.GeneratedSignature(sm.Signature(self.result.signature * 40)),
                 self.settings,
@@ -218,7 +218,7 @@ class EditorTests(unittest.TestCase):
                 for i in range(0, length, 15)
             ]
 
-        with patch.object(sm, "_instruction_groups", side_effect=decode):
+        with patch.object(sm._editor, "_instruction_groups", side_effect=decode):
             e.load(sm.GeneratedSignature(signature, sm.Match(0x1000)), self.settings)
             self.assertEqual(len(e.cells), 510)
             self.assertFalse(e.previous.isEnabled())

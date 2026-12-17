@@ -1,0 +1,515 @@
+# pragma: exclude file
+from __future__ import annotations
+
+import dataclasses
+
+import idaapi
+
+from . import (
+    Clipboard,
+    GenerationStatus,
+    Signature,
+    SignatureByte,
+    SignatureSearcher,
+    SignatureType,
+    UIServices,
+    _FORMAT_LABELS,
+    _SEARCH_DEBOUNCE_MS,
+    _SEARCH_MIN_DEFINED_BYTES,
+    _ignore_progress_message,
+    _instruction_groups,
+    _null_progress,
+)
+
+
+class _SignatureEditor:
+    """Edit a private mask over the original bytes. Only Copy writes the clipboard."""
+
+    _PAGE_SIZE = 512
+
+    def __init__(self, host):
+        self._host = host
+        W, G, C = host._qt
+        self.widget = W.QWidget()
+        layout = W.QVBoxLayout(self.widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._mono = G.QFont(host._mono)
+        if self._mono.pointSizeF() > 0:
+            self._mono.setPointSizeF(self._mono.pointSizeF() + 2)
+        else:
+            self._mono.setPixelSize(self._mono.pixelSize() + 2)
+        palette = self.widget.palette()
+        dark = (
+            palette.window().color().lightness()
+            < palette.windowText().color().lightness()
+        )
+        self._good = "#74d7ae" if dark else "#126443"
+        self._accent = "#80c1ff" if dark else "#135da5"
+        self._amber = "#ffc271" if dark else "#894600"
+        self._shade = "#493826" if dark else "#fff1d7"
+        self.groups = []
+        self.cells = []
+        self._timer = C.QTimer(self.widget)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(_SEARCH_DEBOUNCE_MS)
+        self._timer.timeout.connect(self._check)
+
+        def row():
+            line = W.QHBoxLayout()
+            layout.addLayout(line)
+            return line
+
+        top = row()
+        self.status = W.QLabel()
+        self.status.setWordWrap(True)
+        self.info = W.QLabel()
+        self.detail = W.QCheckBox("Show operands")
+        self.detail.clicked.connect(self._expand)
+        top.addWidget(self.status, 1)
+        top.addWidget(self.info)
+        top.addWidget(self.detail)
+
+        editor = self
+
+        class Scroll(W.QScrollArea):
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                if editor.groups and not editor.detail.isChecked():
+                    editor._wrap()
+
+        self._area = Scroll()
+        self._area.setWidgetResizable(True)
+        self._area.setFrameShape(W.QFrame.Shape.NoFrame)
+        self._area.setMinimumHeight(78)
+        self._area.setMaximumHeight(240)
+        layout.addWidget(self._area, 1)
+        self._pager = W.QWidget()
+        pager = W.QHBoxLayout(self._pager)
+        pager.setContentsMargins(0, 0, 0, 0)
+        self.previous = self._button("Previous", self._previous_page)
+        self.next = self._button("Next", self._next_page)
+        self._page_label = W.QLabel()
+        pager.addWidget(self._page_label, 1)
+        pager.addWidget(self.previous)
+        pager.addWidget(self.next)
+        layout.addWidget(self._pager)
+        tools = row()
+        self.hint = W.QLabel()
+        self.hint.setSizePolicy(
+            W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred
+        )
+        tools.addWidget(self.hint, 1)
+        self.undo = self._button("Undo", self._undo)
+        self.reset = self._button("Reset", lambda: self._edit(self._initial))
+        tools.addWidget(self.undo)
+        tools.addWidget(self.reset)
+        choices = row()
+        self.formats = []
+        self._buttons = W.QButtonGroup(self.widget)
+        for fmt, label in _FORMAT_LABELS.items():
+            button = self._button(label, lambda fmt=fmt: self._format(fmt))
+            button.setCheckable(True)
+            self._buttons.addButton(button)
+            choices.addWidget(button)
+            self.formats.append(button)
+        choices.addStretch()
+        self.output = W.QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setFont(self._mono)
+        self.output.setFixedHeight(self.output.fontMetrics().lineSpacing() * 3 + 14)
+        layout.addWidget(self.output)
+        actions = row()
+        key = G.QKeySequence(G.QKeySequence.StandardKey.Copy)
+        native = key.toString(G.QKeySequence.SequenceFormat.NativeText)
+        self.feedback = W.QLabel(f"{native}   Copy signature")
+        actions.addWidget(self.feedback, 1)
+        self.find = self._button("Find matches", self._find)
+        self.copy = self._button("Copy", self._copy)
+        self.copy.setStyleSheet(
+            "QPushButton {padding: 5px 12px; border-radius: 4px; font-weight: bold; "
+            f"background: {self._accent}; color: palette(window);}}"
+            "QPushButton:disabled {background: palette(mid); color: palette(windowText);}"
+            "QPushButton:focus, QPushButton:hover {border: 1px solid palette(windowText);}"
+        )
+        self.add = self._button("Add to project…", host._project_page.add_signature)
+        actions.addWidget(self.add)
+        actions.addWidget(self.find)
+        actions.addWidget(self.copy)
+        shortcut = getattr(G, "QShortcut", None) or W.QShortcut
+        for key, action in ((key, self._copy), (G.QKeySequence("Ctrl+Z"), self._undo)):
+            binding = shortcut(key, self.widget)
+            binding.setContext(C.Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            binding.activated.connect(action)
+
+    def _button(self, label, action):
+        button = self._host._qt[0].QPushButton(label)
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda _=False: action())
+        return button
+
+    def stop(self):
+        if self._timer.isActive():
+            self._timer.stop()
+            self._status("Edited · unchecked")
+
+    def text(self):
+        return self._text
+
+    def load(self, result, settings):
+        self.stop()
+        self._address = int(result.address) if result.address is not None else None
+        self._scope = self._address if settings.scope_to_segment else None
+        self._count = result.match_count
+        self._partial = result.status == GenerationStatus.PARTIAL_ON_CANCEL
+        self._unchecked = self._address is None or getattr(
+            self._host, "_unchecked_range", False
+        )
+        self._raw = bytes(b.value for b in result.signature)
+        self._initial = frozenset(
+            i for i, b in enumerate(result.signature) if b.is_wildcard
+        )
+        self._mask = self._initial
+        self._trail = []
+        self._anchor = None
+        self._fmt = settings.preferred_format
+        self.detail.setChecked(getattr(settings, "show_operands", False))
+        self._pages = [0]
+        self._pager.setVisible(len(self._raw) > self._PAGE_SIZE)
+        self._show_page()
+        self._render()
+
+    def _next_page(self):
+        self._pages.append(self._page_end)
+        self._show_page()
+
+    def _previous_page(self):
+        self._pages.pop()
+        self._show_page()
+
+    def _show_page(self):
+        # Decode one extra instruction so a page boundary does not turn a
+        # complete instruction into a raw tail. Decoder offsets are page-local.
+        start = self._pages[-1]
+        address = self._address + start if self._address is not None else None
+        length = min(len(self._raw) - start, self._PAGE_SIZE + 16)
+        self.groups = []
+        for group in _instruction_groups(address, length):
+            if group.offset + group.size > self._PAGE_SIZE:
+                break
+            self.groups.append(group)
+        if not self.groups and length:
+            # An unusually large decoded item must still allow forward progress.
+            self.groups = _instruction_groups(None, min(length, self._PAGE_SIZE))
+        self._page_end = start + sum(group.size for group in self.groups)
+        self._page_label.setText(
+            f"Bytes {start + 1}–{self._page_end} of {len(self._raw)}"
+        )
+        self.previous.setEnabled(start > 0)
+        self.next.setEnabled(self._page_end < len(self._raw))
+        self._build()
+        self._paint()
+        self._area.verticalScrollBar().setValue(0)
+        self._area.horizontalScrollBar().setValue(0)
+
+    def _expand(self, checked):
+        self._host._remember_operands(checked)
+        self._build()
+        self._paint()
+        self.fit()
+
+    def fit(self):
+        """Size the floating dialog for the first result or a change of layout."""
+        window = self.widget.window()
+        if not self.groups or not self.widget.isVisible() or not window.layout():
+            return
+        window.layout().activate()
+        height = self._grid.minimumSize().height() + 4
+        if self._grid.minimumSize().width() > self._area.width():
+            height += self._area.horizontalScrollBar().sizeHint().height()
+        height = max(
+            self._area.minimumHeight(), min(height, self._area.maximumHeight())
+        )
+        window.resize(
+            window.width(), max(380, window.height() + height - self._area.height())
+        )
+
+    def _build(self):
+        W, G, C = self._host._qt
+        editor = self
+        detailed = self.detail.isChecked()
+        self.cells = []
+        self._blocks = []
+        panel = W.QWidget()
+        panel.setStyleSheet(
+            """
+            QWidget {background-color: transparent;}
+            QPushButton#byte { border: 1px solid palette(mid); border-radius: 4px;
+                               color: palette(text); background: palette(base); padding: 0; }
+            QPushButton#byte:checked { background: SHADE; color: AMBER; border-color: AMBER; }
+            QPushButton#byte:hover, QPushButton#byte:focus, QPushButton#byte[span="true"] {
+                border: 2px solid ACCENT; }
+            QPushButton#mnemonic { border: none; color: ACCENT; font-weight: bold; padding: 0; }
+            QPushButton#mnemonic:hover, QPushButton#mnemonic:focus { text-decoration: underline; }
+        """.replace("ACCENT", self._accent)
+            .replace("AMBER", self._amber)
+            .replace("SHADE", self._shade)
+        )
+        self._grid = grid = W.QGridLayout(panel)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setVerticalSpacing(6)
+        grid.setHorizontalSpacing(12)
+        grid.setAlignment(C.Qt.AlignmentFlag.AlignTop)
+
+        class Offset(W.QLabel):
+            def mouseDoubleClickEvent(self, event):
+                if editor._address is not None:
+                    idaapi.jumpto(editor._address + self.offset)
+                super().mouseDoubleClickEvent(event)
+
+        class Operand(W.QLabel):
+            def mark(self, on):
+                for cell in self.targets:
+                    cell.setProperty("span", on)
+                    cell.style().unpolish(cell)
+                    cell.style().polish(cell)
+                    cell.update()
+
+            def enterEvent(self, event):
+                self.mark(True)
+                super().enterEvent(event)
+
+            def leaveEvent(self, event):
+                self.mark(False)
+                super().leaveEvent(event)
+
+        class Byte(W.QPushButton):
+            def enterEvent(self, event):
+                editor.hint.setText(self.toolTip())
+                super().enterEvent(event)
+
+            def leaveEvent(self, event):
+                editor._hint()
+                super().leaveEvent(event)
+
+        self._hint()
+        for row, group in enumerate(self.groups):
+            offset = self._pages[-1] + group.offset
+            indices = range(offset, offset + group.size)
+            title = self._button(group.mnemonic, lambda r=indices: self._toggle(r))
+            title.setObjectName("mnemonic")
+            title.setToolTip("Toggle the whole instruction")
+            title.setFont(self._host._mono)
+            off = Offset(f"+{offset:02X}")
+            off.offset = offset
+            off.setFont(self._host._mono)
+            if self._address is not None:
+                off.setToolTip(f"Double-click to jump to {self._address + offset:#x}")
+            line = W.QHBoxLayout()
+            line.setSpacing(3)
+            for i in indices:
+                cell = Byte()
+                cell.setAutoDefault(False)
+                cell.setCheckable(True)
+                cell.setObjectName("byte")
+                cell.setFont(self._mono)
+                cell.setToolTip(
+                    f"+{i:02X}   {self._raw[i]:02X}   ·   {group.mnemonic} {', '.join(group.operands)}"
+                )
+                cell.clicked.connect(lambda _=False, i=i: self._click(i))
+                width = max(32, cell.fontMetrics().horizontalAdvance("00") + 12)
+                cell.setFixedSize(width, 30 if detailed else 36)
+                line.addWidget(cell)
+                self.cells.append(cell)
+            if detailed:
+                line.addStretch()
+                grid.addWidget(off, row, 0)
+                grid.addLayout(line, row, 1)
+                grid.addWidget(title, row, 2)
+                operands = W.QHBoxLayout()
+                for j, text in enumerate(group.operands):
+                    item = Operand()
+                    item.setTextFormat(C.Qt.TextFormat.PlainText)
+                    item.setText(text + ("," if j + 1 < len(group.operands) else ""))
+                    item.setFont(self._host._mono)
+                    span = group.spans[j] if j < len(group.spans) else ()
+                    item.targets = [self.cells[i] for i in span]
+                    operands.addWidget(item)
+                operands.addStretch()
+                grid.addLayout(operands, row, 3)
+                grid.setColumnStretch(3, 1)
+            else:
+                block = W.QWidget(panel)
+                column = W.QVBoxLayout(block)
+                column.setContentsMargins(0, 0, 0, 0)
+                column.setSpacing(3)
+                heading = W.QHBoxLayout()
+                heading.setSpacing(9)
+                heading.addWidget(title)
+                heading.addWidget(off)
+                heading.addStretch()
+                column.addLayout(heading)
+                column.addLayout(line)
+                block.setFixedWidth(block.minimumSizeHint().width())
+                self._blocks.append(block)
+        if not detailed:
+            self._wrap()
+        self._area.setWidget(panel)
+
+    def _wrap(self):
+        # Each row owns its own horizontal layout so instructions can vary in width.
+        while self._grid.count():
+            self._grid.takeAt(0)
+        width = self._area.width() - self._area.verticalScrollBar().sizeHint().width()
+        used = 0
+        for block in self._blocks:
+            size = block.minimumSizeHint().width()
+            if not used or used + size > width:
+                line = self._host._qt[0].QHBoxLayout()
+                line.setSpacing(12)
+                self._grid.addLayout(line, self._grid.count(), 0)
+                line.addStretch()
+                used = 0
+            line.insertWidget(line.count() - 1, block)
+            used += size + line.spacing()
+        self._grid.invalidate()
+
+    def _hint(self):
+        self.hint.setText("Click a byte to toggle it. Shift-click for a range.")
+
+    def _click(self, index):
+        W, _, C = self._host._qt
+        first = index
+        if (
+            self._anchor is not None
+            and W.QApplication.keyboardModifiers() & C.Qt.KeyboardModifier.ShiftModifier
+        ):
+            first = self._anchor
+        self._anchor = index
+        self._toggle(range(min(first, index), max(first, index) + 1))
+
+    def _toggle(self, indices):
+        selected = frozenset(indices)
+        self._edit(
+            self._mask - selected if selected <= self._mask else self._mask | selected
+        )
+
+    def _edit(self, mask):
+        self._trail.append(self._mask)
+        self._mask = mask
+        self._render()
+
+    def _undo(self):
+        if self._trail:
+            self._mask = self._trail.pop()
+            self._anchor = None
+            self._render()
+
+    def _paint(self):
+        for i, cell in enumerate(self.cells, self._pages[-1]):
+            wildcard = i in self._mask
+            cell.setChecked(wildcard)
+            cell.setText("?" if wildcard else f"{self._raw[i]:02X}")
+            cell.setAccessibleName(
+                f"Byte {i + 1}, {self._raw[i]:02X}" + (", wildcard" if wildcard else "")
+            )
+
+    def _format(self, fmt):
+        self._fmt = fmt
+        self.formats[list(SignatureType).index(fmt)].setChecked(True)
+        self._text = format(self._signature, fmt.value)
+        preview = self._text if len(self._text) <= 8192 else self._text[:8192] + "…"
+        self.output.setPlainText(preview)
+        self.copy.setText("Copy " + _FORMAT_LABELS[fmt])
+
+    def _render(self):
+        self.stop()
+        self._paint()
+        self._signature = Signature(
+            SignatureByte(v, i in self._mask) for i, v in enumerate(self._raw)
+        )
+        self._format(self._fmt)
+        fixed = len(self._raw) - len(self._mask)
+        n = len(self._mask)
+        self.info.setText(
+            f"{len(self._raw)} bytes  ·  {n} wildcard" + ("s" if n != 1 else "")
+        )
+        self.undo.setEnabled(bool(self._trail))
+        self.reset.setEnabled(self._mask != self._initial)
+        self.add.setEnabled(bool(fixed))
+        self.copy.setEnabled(bool(fixed))
+        self.find.setEnabled(bool(fixed))
+        if not fixed:
+            self._status("Keep a fixed byte")
+        elif self._mask == self._initial:
+            if self._partial:
+                count = self._count
+                self._status(
+                    "Not unique"
+                    if count is None
+                    else f"{count} matches" + self._suffix()
+                )
+            elif self._unchecked:
+                self._status("Unchecked selection")
+            else:
+                self._status("Unique" + self._suffix())
+        elif (
+            len(self._raw) > self._PAGE_SIZE
+            or not self._host._auto_search_ok
+            or fixed < _SEARCH_MIN_DEFINED_BYTES
+        ):
+            self._status("Use Find matches to check")
+        else:
+            self._status("Checking…")
+            self._timer.start()
+
+    def _suffix(self):
+        return " in segment" if self._scope is not None else " in database"
+
+    def _status(self, text):
+        color = (
+            self._good
+            if text.startswith("Unique") and not self._partial
+            else self._amber
+        )
+        self.status.setStyleSheet(f"color: {color}; font-weight: bold;")
+        self.status.setText(("Partial · " if self._partial else "") + text)
+
+    def _check(self):
+        try:
+            scope = SignatureSearcher._scope_for_ea(self._scope)
+            if self._scope is not None and scope is None:
+                self._status("Segment unavailable")
+                return
+            # Live checks cannot open a progress box on every edit.
+            quiet = dataclasses.replace(
+                UIServices.current(),
+                progress=_null_progress,
+                replace_progress_message=_ignore_progress_message,
+            )
+            with UIServices.use(quiet):
+                hits = SignatureSearcher.find_all(
+                    format(self._signature, "ida"),
+                    scope=scope,
+                    skip_more_than_one=True,
+                    raise_on_cancel=True,
+                )
+        except Exception:
+            self._status("Check unavailable")
+            return
+        if not hits:
+            message = "0 matches"
+        elif len(hits) > 1:
+            message = "2+ matches"
+        else:
+            message = "Unique" if int(hits[0]) == self._address else "1 match elsewhere"
+        self._status(message + self._suffix())
+
+    def _find(self):
+        self.stop()
+        self._host._find_edited(format(self._signature, "ida"), self._scope)
+
+    def _copy(self):
+        if self.copy.isEnabled():
+            self.copy.setText(
+                "Copied" if Clipboard.set_text(self.text()) else "Copy failed"
+            )

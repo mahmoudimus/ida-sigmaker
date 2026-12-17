@@ -3,6 +3,7 @@
 import builtins
 import contextlib
 import dataclasses
+import functools
 import inspect
 from pathlib import Path
 import sys
@@ -10,12 +11,15 @@ import types
 import unittest
 from unittest.mock import MagicMock, patch
 
+from tools.build_standalone import build_standalone
+
+
+standalone_source = functools.cache(build_standalone)
+
 
 @contextlib.contextmanager
 def embedded(*, stripped=False, probe=False):
-    source = (
-        Path(__file__).resolve().parents[1] / "src/sigmaker/__init__.py"
-    ).read_text(encoding="utf-8")
+    source = standalone_source()
     if stripped:
         source, marker, _ = source.partition("class Profiler:")
         assert marker, "Update the engine-only boundary"

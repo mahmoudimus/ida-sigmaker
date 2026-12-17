@@ -12,22 +12,24 @@ from tests import unit_test_qt as qt
 
 @unittest.skipIf(qt.QApplication is None, "requires PySide6 or PyQt5")
 class ProjectTests(unittest.TestCase):
+    standalone = False
     setUpClass = classmethod(qt.QtTests.setUpClass.__func__)
 
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
         sm = self.sm
+        self.project_ui = sm if self.standalone else sm._project_ui
         self.path = stack.enter_context(
-            patch.object(sm, "_project_idb_path", return_value="current.i64")
+            patch.object(self.project_ui, "_project_idb_path", return_value="current.i64")
         )
         self.load = stack.enter_context(
-            patch.object(sm, "_load_idb_project", return_value=None)
+            patch.object(self.project_ui, "_load_idb_project", return_value=None)
         )
-        self.save = stack.enter_context(patch.object(sm, "_save_idb_project"))
-        stack.enter_context(patch.object(sm, "_project_python", return_value="python"))
+        self.save = stack.enter_context(patch.object(self.project_ui, "_save_idb_project"))
+        stack.enter_context(patch.object(self.project_ui, "_project_python", return_value="python"))
         stack.enter_context(
-            patch.object(sm, "_project_context", return_value=("current", "x64"))
+            patch.object(self.project_ui, "_project_context", return_value=("current", "x64"))
         )
         self.project = sm._SignatureProject(
             "Atlas",
@@ -588,7 +590,7 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(page.selected(), [0, 1])
         page.override.click()
         with patch.object(
-            self.sm, "_apply_project_renames", return_value="Done"
+            self.project_ui, "_apply_project_renames", return_value="Done"
         ) as apply:
             page.apply.click()
             self.finish()
@@ -605,7 +607,7 @@ class ProjectTests(unittest.TestCase):
             done.set()
             return self.project
 
-        with patch.object(self.sm, "_import_idb_project", side_effect=worker):
+        with patch.object(self.project_ui, "_import_idb_project", side_effect=worker):
             for cancel in (True, False):
                 done.clear()
                 page.read_idb("old.i64")
@@ -646,7 +648,7 @@ class ProjectTests(unittest.TestCase):
             threads.append(threading.get_ident())
             return self.project
 
-        with patch.object(self.sm, "_import_idb_project", side_effect=worker):
+        with patch.object(self.project_ui, "_import_idb_project", side_effect=worker):
             page.read_idb("old.i64")
             self.finish()
         self.assertNotEqual(threads[0], threading.get_ident())
@@ -700,7 +702,7 @@ class ProjectTests(unittest.TestCase):
             target.write_bytes(b"original")
             script = target.with_suffix(".py")
             with (
-                patch.object(self.sm, "_project_script", return_value="# example"),
+                patch.object(self.project_ui, "_project_script", return_value="# example"),
                 patch.object(widgets.QDialog, "exec", return_value=1),
                 patch.object(
                     widgets.QFileDialog,
@@ -716,7 +718,7 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(script.read_text(), "# example")
 
     def test_unavailable_import_keeps_json_and_table_enabled(self):
-        with patch.object(self.sm, "_project_python", return_value=None):
+        with patch.object(self.project_ui, "_project_python", return_value=None):
             self.page.render()
         self.assertFalse(self.page.from_db.isEnabled())
         self.assertTrue(self.page.from_json.isEnabled())
@@ -736,7 +738,7 @@ class ProjectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "rename.py"
             with (
-                patch.object(self.sm, "_project_script", side_effect=["old", "new"]),
+                patch.object(self.project_ui, "_project_script", side_effect=["old", "new"]),
                 patch.object(widgets.QDialog, "exec", return_value=1),
                 patch.object(
                     widgets.QFileDialog,
@@ -748,3 +750,7 @@ class ProjectTests(unittest.TestCase):
                 self.finish()
             self.assertFalse(script.exists())
             self.assertIn("review again", page.note.text())
+
+
+class StandaloneProjectTests(ProjectTests):
+    standalone = True

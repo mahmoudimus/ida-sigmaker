@@ -2,7 +2,14 @@ import importlib.util
 import json
 import pathlib
 import re
+import subprocess
+import sys
+import tempfile
+import types
 import unittest
+from unittest.mock import MagicMock, patch
+
+from tools.build_standalone import build_standalone
 
 try:
     import tomllib
@@ -42,6 +49,17 @@ class TestWheelBuildConfiguration(unittest.TestCase):
         self.assertIn("Programming Language :: Python :: 3.14", project["classifiers"])
 
 
+class TestStandaloneBuild(unittest.TestCase):
+    def test_default_and_release_outputs_match(self):
+        command = [sys.executable, str(ROOT / "tools/build_standalone.py")]
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(command, cwd=tmp, check=True)
+            subprocess.run([*command, "sigmaker.py"], cwd=tmp, check=True)
+            expected = build_standalone().encode("utf-8")
+            for name in ("dist/sigmaker.py", "sigmaker.py"):
+                self.assertEqual((pathlib.Path(tmp) / name).read_bytes(), expected)
+
+
 class TestHCLIPackaging(unittest.TestCase):
     def setUp(self):
         self.manifest = json.loads((ROOT / "ida-plugin.json").read_text())
@@ -49,9 +67,7 @@ class TestHCLIPackaging(unittest.TestCase):
 
     def test_manifest_has_hcli_metadata(self):
         self.assertEqual(self.manifest["$schema"], HCLI_SCHEMA)
-        self.assertEqual(
-            self.plugin["entryPoint"], "src/sigmaker/__init__.py"
-        )
+        self.assertEqual(self.plugin["entryPoint"], "plugin.py")
         self.assertTrue((ROOT / self.plugin["entryPoint"]).is_file())
         self.assertEqual(self.plugin["urls"]["repository"], REPOSITORY_URL)
         self.assertTrue(self.plugin["authors"])
@@ -59,6 +75,41 @@ class TestHCLIPackaging(unittest.TestCase):
         self.assertEqual(self.plugin["license"], "MIT")
         self.assertTrue(self.plugin["keywords"])
         self.assertEqual(self.plugin["idaVersions"], SUPPORTED_IDA_VERSIONS)
+
+    def test_hcli_loads_local_package_from_a_nonpackage_entry_point(self):
+        spec = importlib.util.spec_from_file_location("ida_plugin_test", ROOT / self.plugin["entryPoint"])
+        entry = importlib.util.module_from_spec(spec)
+        installed = types.ModuleType("sigmaker")
+        modules = {
+            "sigmaker": installed,
+            "sigmaker._speedups": None,
+            "idaapi": MagicMock(Form=object, plugin_t=object, UI_Hooks=object),
+            "ida_registry": MagicMock(),
+            "idc": MagicMock(),
+            "ida_allins": types.ModuleType("ida_allins"),
+        }
+        original_path = sys.path.copy()
+        with patch.dict(sys.modules, modules):
+            # Fail the last UI import to exercise partial initialization.
+            class MissingWindow:
+                @staticmethod
+                def find_spec(fullname, path, target=None):
+                    if fullname == "_sigmaker_hcli._window":
+                        raise ImportError("missing window")
+
+            with patch.object(sys, "meta_path", [MissingWindow, *sys.meta_path]):
+                with self.assertRaisesRegex(ImportError, "missing window"):
+                    spec.loader.exec_module(entry)
+            self.assertFalse(any(name.startswith("_sigmaker_hcli") for name in sys.modules))
+            for _ in range(2):
+                spec.loader.exec_module(entry)
+                plugin = entry.PLUGIN_ENTRY()
+                package = sys.modules[type(plugin).__module__]
+                self.assertEqual(pathlib.Path(package.__file__), ROOT / "src/sigmaker/__init__.py")
+                self.assertIs(package.SigMakerContent, package._window.SigMakerContent)
+                self.assertIs(package._window.idaapi, modules["idaapi"])
+            self.assertIs(sys.modules["sigmaker"], installed)
+            self.assertEqual(sys.path, original_path)
 
     def test_hcli_installs_the_matching_speedup_wheel(self):
         self.assertEqual(

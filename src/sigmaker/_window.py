@@ -1,0 +1,644 @@
+# pragma: exclude file
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import typing
+import weakref
+
+import idaapi
+
+from . import (
+    Clipboard,
+    GeneratedSignature,
+    PLUGIN_VERSION,
+    SIMD_SPEEDUP_AVAILABLE,
+    SearchResults,
+    SigMakerPlugin,
+    SigMakerSettings,
+    SignatureSearcher,
+    UIServices,
+    UserCanceledError,
+    _AUTO_SEARCH_MAX_DB_BYTES,
+    _IDA_IS_IDAQ,
+    _SEARCH_DEBOUNCE_MS,
+    _SEARCH_MIN_DEFINED_BYTES,
+    _database_span_bytes,
+    _func_name_suffix,
+    _load_qt,
+    defined_byte_count,
+)
+from ._editor import _SignatureEditor
+from ._project_ui import _ProjectPage
+
+
+class SigMakerContent:
+    """Shared Create, Search and Project pages for the floating dialogs."""
+
+    def __init__(self, plugin: "SigMakerPlugin", search_only: bool = False) -> None:
+        self._plugin = plugin
+        self._search_only = search_only
+        self._tabs = self._result_tree = self._recent_tree = None
+        self._search_edit = self._search_tree = None
+        self._copy_button = None
+        self._editor = None
+        self._scope_anchor = None
+        self._query_revision = 0
+        self._unchecked_range = False
+
+    def build(self, container) -> None:
+        self._qt = _load_qt()
+        if self._qt is None:
+            return
+        W, G, C = self._qt
+        self._user_role = int(C.Qt.ItemDataRole.UserRole)
+        self._mono = G.QFontDatabase.systemFont(G.QFontDatabase.SystemFont.FixedFont)
+        if not G.QFontInfo(self._mono).fixedPitch():
+            self._mono = G.QFont("monospace")
+            self._mono.setStyleHint(G.QFont.StyleHint.Monospace)
+        self._auto_search_ok = _database_span_bytes() <= _AUTO_SEARCH_MAX_DB_BYTES
+        outer = W.QVBoxLayout(container)
+        outer.setContentsMargins(10, 10, 10, 10)
+        search = container
+        if not self._search_only:
+            self._tabs = W.QTabWidget()
+            outer.addWidget(self._tabs)
+            create = W.QWidget()
+            search = W.QWidget()
+            # The hidden match list should not force a tall empty Create page.
+            search.setSizePolicy(W.QSizePolicy.Policy.Preferred, W.QSizePolicy.Policy.Ignored)
+            self._tabs.addTab(create, "Create")
+            self._tabs.addTab(search, "Search")
+            project = W.QWidget()
+            project.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Ignored)
+            self._tabs.addTab(project, "Project")
+            self._project_page = _ProjectPage(self, project)
+            if isinstance(container, W.QDialog):
+                container.finished.connect(self._project_page.close)
+            settings = W.QToolButton()
+            settings.setText("Settings…")
+            simd = "SIMD" if SIMD_SPEEDUP_AVAILABLE else "no SIMD"
+            settings.setToolTip(f"SigMaker v{PLUGIN_VERSION} · {simd}")
+            settings.clicked.connect(lambda: self._plugin._action_settings())
+            self._tabs.setCornerWidget(settings)
+            self._build_create(W.QVBoxLayout(create))
+            self._tabs.currentChanged.connect(self._page_changed)
+        self._build_search(outer if self._search_only else W.QVBoxLayout(search), container)
+
+    def _label(self, text):
+        W, _, C = self._qt
+        label = W.QLabel(text)
+        label.setTextFormat(C.Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
+        return label
+
+    def _tree(self, left, right):
+        W, _, C = self._qt
+
+        class ResultTree(W.QTreeWidget):
+            def keyPressEvent(self, event):
+                # macOS does not consistently emit itemActivated on Return.
+                if event.key() in (C.Qt.Key.Key_Return, C.Qt.Key.Key_Enter):
+                    if self.selectedItems():
+                        self.itemActivated.emit(self.selectedItems()[0], 0)
+                    event.accept()
+                    return
+                super().keyPressEvent(event)
+
+        class PaddedRows(W.QStyledItemDelegate):
+            def sizeHint(self, option, index):
+                return super().sizeHint(option, index) + C.QSize(10, 6)
+
+        tree = ResultTree()
+        tree.setItemDelegate(PaddedRows(tree))
+        tree.setHeaderLabels([left, right])
+        tree.setRootIsDecorated(False)
+        tree.setAlternatingRowColors(True)
+        tree.setUniformRowHeights(True)
+        tree.header().setSectionResizeMode(0, W.QHeaderView.ResizeMode.ResizeToContents)
+        tree.itemActivated.connect(self._on_row_activated)
+        return tree
+
+    def _button(self, text, handler):
+        button = self._qt[0].QPushButton(text)
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda _=False: handler())
+        return button
+
+    def _build_create(self, layout):
+        W, G, C = self._qt
+        actions = W.QHBoxLayout()
+        self._source = self._label("")
+        self._source.setTextFormat(C.Qt.TextFormat.RichText)
+        self._source.setWordWrap(False)
+        actions.addWidget(self._source, 1)
+        self._recent_menu = W.QPushButton("Recent")
+        self._recent_menu.setAutoDefault(False)
+        self._recent_menu.setMenu(W.QMenu(self._recent_menu))
+        self._recent_menu.hide()
+        actions.addWidget(self._recent_menu)
+        self._generate = W.QToolButton()
+        self._generate.setPopupMode(W.QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        menu = W.QMenu(self._generate)
+        self._generate.setMenu(menu)
+        for label, handler in (
+            ("At cursor", self._plugin._action_create_cursor),
+            ("In function", self._plugin._action_create_function),
+            ("From xrefs", self._plugin._action_create_xrefs),
+            ("Copy selection", self._plugin._action_copy_selection),
+        ):
+            menu.addAction(label).triggered.connect(lambda _=False, fn=handler: fn())
+        self._generate.clicked.connect(self._generate_primary)
+        actions.addWidget(self._generate)
+        layout.addLayout(actions)
+        self._create_layout = layout
+        self._rows = W.QWidget()
+        rows = W.QVBoxLayout(self._rows)
+        rows.setContentsMargins(0, 0, 0, 0)
+        self._status_label = self._label(
+            "Ctrl-Alt-S   Open SigMaker.\n"
+            "Ctrl-Alt-F   Search for a signature.\n\n"
+            "Use the button menu for functions, references or a selection."
+        )
+        rows.addWidget(self._status_label)
+        self._result_tree = self._tree("Format", "Signature")
+        self._result_tree.hide()
+        self._recent_tree = self._tree("Address", "Recent signatures")
+        rows.addWidget(self._result_tree, 5)
+        rows.addWidget(self._recent_tree, 4)
+        footer = W.QHBoxLayout()
+        self._feedback = self._label("Select a row to copy its full signature.")
+        footer.addWidget(self._feedback, 1)
+        self._copy_button = self._button("Copy selected", self._copy_selected)
+        self._copy_button.setEnabled(False)
+        footer.addWidget(self._copy_button)
+        rows.addLayout(footer)
+        layout.addWidget(self._rows, 1)
+        self._update_context()
+
+        class ActivationFilter(C.QObject):
+            def eventFilter(inner, obj, event):
+                if event.type() in (C.QEvent.Type.WindowActivate, C.QEvent.Type.FocusIn):
+                    self._update_context()
+                    if self._tabs.currentIndex() == 2:
+                        self._project_page.open()
+                return False
+
+        self._activation = ActivationFilter(self._tabs)
+        self._tabs.window().installEventFilter(self._activation)
+        self._generate.installEventFilter(self._activation)
+        for tree in (self._result_tree, self._recent_tree):
+            tree.itemSelectionChanged.connect(
+                lambda tree=tree: self._selection_changed(tree)
+            )
+            shortcut = getattr(G, "QShortcut", None) or W.QShortcut
+            copy = shortcut(G.QKeySequence.StandardKey.Copy, tree)
+            copy.setContext(self._qt[2].Qt.ShortcutContext.WidgetShortcut)
+            copy.activated.connect(self._copy_selected)
+        self._refresh_recent()
+        if not self._recent_tree.topLevelItemCount():
+            self._feedback.hide()
+            self._copy_button.hide()
+
+    def _update_context(self):
+        selected = False
+        with contextlib.suppress(Exception):
+            selected, _, _ = idaapi.read_range_selection(idaapi.get_current_viewer())
+        data = False
+        with contextlib.suppress(Exception):
+            ea = idaapi.get_screen_ea()
+            if self._rows.isVisibleTo(self._tabs):
+                self._describe_address(int(ea))
+            if idaapi.is_mapped(ea):
+                flags = idaapi.get_flags(ea)
+                data = idaapi.is_data(flags) and not idaapi.is_code(flags)
+        if selected:
+            self._generate.setText("Copy selection")
+            return self._plugin._action_copy_selection
+        if data:
+            self._generate.setText("From xrefs")
+            return self._plugin._action_create_xrefs
+        self._generate.setText("Generate at cursor")
+        return self._plugin._action_create_cursor
+
+    def _describe_address(self, ea, mode=""):
+        from html import escape
+
+        name = _func_name_suffix(ea).strip()[1:-1]
+        self._source.setToolTip(name)
+        short = self._source.fontMetrics().elidedText(
+            name, self._qt[2].Qt.TextElideMode.ElideRight, 135
+        )
+        title = f"<b>{escape(short)}</b> &nbsp; " if name else ""
+        suffix = f" &nbsp; · &nbsp; {escape(mode)}" if mode else ""
+        self._source.setText(f"{title}{ea:#x}{suffix}")
+
+    def _generate_primary(self):
+        handler = self._update_context()
+        handler()
+
+    def _remember_operands(self, checked):
+        store = self._plugin._settings_store
+        store.save(dataclasses.replace(store.load(), show_operands=bool(checked)))
+
+    def _find_edited(self, text, scope_ea):
+        self.focus_search()
+        self._search_edit.setText(text)
+        self._segment_only.setChecked(scope_ea is not None)
+        self._scope_anchor = scope_ea
+        self._segment_only.setText(
+            f"Segment containing {scope_ea:#x}" if scope_ea is not None else "Current segment only"
+        )
+        editor = self._editor
+        signature = editor._signature if editor else None
+        results = self.run_search(force=True)
+        if (
+            results is None
+            or editor is None
+            or editor.widget.isHidden()
+            or signature is not editor._signature
+            or editor._scope != scope_ea
+            or format(signature, "ida") != text
+        ):
+            return
+        count = results.match_count
+        if count == 1:
+            status = "Unique" if int(results.matches[0]) == editor._address else "1 match elsewhere"
+        else:
+            status = f"{count} matches"
+        editor._status(status + editor._suffix())
+
+    def _build_search(self, layout, container):
+        W, _, C = self._qt
+        self._search_edit = W.QLineEdit()
+        self._search_edit.setPlaceholderText("Paste a signature in any supported format")
+        self._search_edit.setFont(self._mono)
+        self._search_edit.setClearButtonEnabled(True)
+        row = W.QHBoxLayout()
+        row.addWidget(self._search_edit, 1)
+        row.addWidget(self._button("Search", lambda: self.run_search(force=True)))
+        layout.addLayout(row)
+        self._segment_only = W.QCheckBox("Current segment only")
+        self._segment_only.setChecked(self._plugin._settings_store.load().scope_to_segment)
+        layout.addWidget(self._segment_only)
+        self._count_label = self._label("Enter a signature to find matches.")
+        layout.addWidget(self._count_label)
+        self._search_tree = self._tree("Address", "Function")
+        layout.addWidget(self._search_tree, 1)
+        layout.addWidget(self._label("Double-click a match or press Enter to jump."))
+        self._search_timer = C.QTimer(container)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(_SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self.run_search)
+        self._search_edit.textChanged.connect(self._schedule_search)
+        self._segment_only.toggled.connect(self._schedule_search)
+        self._search_edit.returnPressed.connect(lambda: self.run_search(force=True))
+
+    def _page_changed(self, index):
+        policy = self._qt[0].QSizePolicy.Policy
+        self._tabs.widget(1).setSizePolicy(
+            policy.Preferred, policy.Preferred if index == 1 else policy.Ignored
+        )
+        self._tabs.widget(2).setSizePolicy(
+            policy.Preferred if index == 2 else policy.Ignored,
+            policy.Preferred if index == 2 else policy.Ignored,
+        )
+        if index != 2 and self._project_page.busy():
+            self._project_page.dismiss()
+        if index == 2:
+            window = self._tabs.window()
+            window.resize(max(window.width(), 680), max(window.height(), 450))
+            self._project_page.open()
+        if index == 1:
+            window = self._tabs.window()
+            if window.height() < 350:
+                window.resize(window.width(), 350)
+            self._search_edit.setFocus()
+        else:
+            self._search_timer.stop()
+
+    def focus_search(self) -> None:
+        if self._tabs is not None:
+            self._tabs.setCurrentIndex(1)
+        if self._search_edit is not None:
+            self._search_edit.setFocus()
+            self._search_edit.selectAll()
+
+    def _schedule_search(self, *_args):
+        self._query_revision += 1
+        self._scope_anchor = None
+        self._segment_only.setText("Current segment only")
+        self._search_timer.stop()
+        self._search_tree.clear()
+        text = self._search_edit.text().strip()
+        self._count_label.setText("Press Enter to search." if text else "Enter a signature to find matches.")
+        if text:
+            self._search_timer.start()
+
+    def run_search(self, force: bool = False) -> SearchResults | None:
+        self._query_revision += 1
+        revision = self._query_revision
+        self._search_timer.stop()
+        self._search_tree.clear()
+        text = self._search_edit.text().strip()
+        if not text:
+            self._count_label.setText("Enter a signature to find matches.")
+            return
+        if not force:
+            if not self._auto_search_ok:
+                self._count_label.setText("Press Enter to search this large database.")
+                return
+            if defined_byte_count(text) < _SEARCH_MIN_DEFINED_BYTES:
+                self._count_label.setText("Press Enter to search.")
+                return
+        try:
+            scope_ea = self._scope_anchor
+            if scope_ea is None and self._segment_only.isChecked():
+                scope_ea = idaapi.get_screen_ea()
+            if scope_ea is not None and SignatureSearcher._scope_for_ea(scope_ea) is None:
+                self._count_label.setText("Segment unavailable")
+                return
+            # The library may return hits collected before cancellation. The
+            # dialog needs a complete count before reporting uniqueness.
+            services = UIServices.current()
+
+            def check_cancel():
+                if services.cancel_requested():
+                    raise UserCanceledError("Search canceled")
+                return False
+
+            with UIServices.use(dataclasses.replace(services, cancel_requested=check_cancel)):
+                results = SignatureSearcher.from_signature(text).search(scope_ea=scope_ea)
+        except UserCanceledError:
+            self._count_label.setText("Search canceled")
+            return
+        except Exception as exc:
+            self._count_label.setText(f"Search error: {exc}")
+            return
+        if revision != self._query_revision:
+            return
+        if results.error:
+            self._count_label.setText(results.error)
+            return
+        count = results.match_count
+        message = "1 match" if count == 1 else f"{count} matches"
+        if count > 200:
+            message += " · showing the first 200"
+        self._count_label.setText(message)
+        for match in results.matches[:200]:
+            ea = int(match)
+            name = _func_name_suffix(ea).strip()
+            self._add_row(self._search_tree, ea, f"{ea:#x}", name[1:-1] or "—", None)
+        return results
+
+    def _selection_changed(self, tree):
+        if tree.selectedItems():
+            other = self._recent_tree if tree is self._result_tree else self._result_tree
+            other.clearSelection()
+        item = self._selected_item()
+        payload = item.data(0, self._user_role) if item else {}
+        label = "Copy selected"
+        if "copy" in payload:
+            source = item.text(0)
+            label = f"Copy signature at {source}" if source.startswith("0x") else f"Copy {source}"
+        self._copy_button.setText(label)
+        self._copy_button.setEnabled("copy" in payload)
+        self._feedback.setText("Enter jumps to the address." if "jump" in payload else "")
+
+    def _selected_item(self):
+        for tree in (self._result_tree, self._recent_tree):
+            selected = tree.selectedItems()
+            if selected:
+                return selected[0]
+        return None
+
+    def _on_row_activated(self, item, _column) -> None:
+        payload = item.data(0, self._user_role)
+        if "jump" in payload:
+            idaapi.jumpto(payload["jump"])
+        elif "copy" in payload:
+            self._copy(payload["copy"])
+
+    def _copy_selected(self) -> None:
+        item = self._selected_item()
+        if item is not None:
+            text = item.data(0, self._user_role).get("copy")
+            if text is not None:
+                self._copy(text)
+
+    def _copy(self, text):
+        ok = Clipboard.set_text(text)
+        self._feedback.setText("Copied to clipboard" if ok else "Could not copy to clipboard.")
+
+    def _add_row(self, tree, ea, left, right, copy_text):
+        item = self._qt[0].QTreeWidgetItem([str(left), str(right)])
+        payload = {}
+        if ea is not None:
+            payload["jump"] = int(ea)
+            item.setFont(0, self._mono)
+        if copy_text is not None:
+            payload["copy"] = copy_text
+            item.setFont(1, self._mono)
+        item.setToolTip(1, copy_text or str(right))
+        item.setData(0, self._user_role, payload)
+        tree.addTopLevelItem(item)
+
+    def show_rows(self, status_text: str, rows) -> None:
+        """Fill the Create page with format or xref rows."""
+        if self._result_tree is None:
+            return
+        if self._editor is not None:
+            self._editor.stop()
+            self._editor.widget.hide()
+        self._recent_menu.hide()
+        self._rows.show()
+        self._result_tree.show()
+        self._feedback.show()
+        self._copy_button.show()
+        self._update_context()
+        self._status_label.setText(status_text)
+        tree = self._result_tree
+        tree.clear()
+        rows = list(rows)
+        xrefs = any(ea is not None for ea, *_ in rows)
+        tree.setHeaderLabels(["Address", "Reference"] if xrefs else ["Format", "Signature"])
+        for row in rows:
+            self._add_row(tree, *row)
+        if tree.topLevelItemCount():
+            tree.setCurrentItem(tree.topLevelItem(0))
+
+    def show_signature_result(
+        self, result: "GeneratedSignature", settings: "SigMakerSettings",
+        *, unchecked_range: bool = False,
+    ) -> None:
+        if not result.signature or self._search_only:
+            return
+        self._unchecked_range = unchecked_range
+        first = self._editor is None
+        if first:
+            self._editor = _SignatureEditor(self)
+            self._create_layout.insertWidget(1, self._editor.widget, 1)
+        self._rows.hide()
+        self._editor.load(result, settings)
+        if result.address is not None:
+            groups = self._editor.groups
+            self._describe_address(int(result.address), groups[0].mode if groups else "")
+        else:
+            self._source.setText("Selection")
+        self._editor.widget.show()
+        self._refresh_recent()
+        self._recent_menu.setVisible(bool(self._recent_menu.menu().actions()))
+        if first:
+            self._editor.fit()
+
+    def _refresh_recent(self) -> None:
+        if self._recent_tree is None:
+            return
+        self._recent_tree.clear()
+        self._recent_menu.setText("Recent")
+        menu = self._recent_menu.menu()
+        menu.clear()
+        for ea, text in self._plugin._recent.entries():
+            action = menu.addAction(f"{ea:#x}{_func_name_suffix(ea)}   {text[:40]}")
+            action.triggered.connect(lambda _=False, value=text: self._copy_recent(value))
+            self._add_row(self._recent_tree, None, f"{ea:#x}", text, text)
+
+        self._recent_tree.setVisible(bool(self._recent_tree.topLevelItemCount()))
+
+    def _copy_recent(self, text):
+        ok = Clipboard.set_text(text)
+        self._recent_menu.setText("Recent · Copied" if ok else "Recent · Copy failed")
+
+    def _stop_editor(self):
+        if self._editor is not None:
+            self._editor.stop()
+
+
+class SigMakerDialog:
+    """The SigMaker window: a floating dialog hosting SigMakerContent.
+
+    Esc dismisses it. Results publish into it only while it is open; the
+    create verbs never open UI on their own.
+    """
+
+    _instance: typing.Optional["SigMakerDialog"] = None
+
+    def __init__(self, plugin: "SigMakerPlugin") -> None:
+        self._plugin = plugin
+        self._dialog = None
+        self._content = SigMakerContent(plugin)
+
+    @classmethod
+    def available(cls) -> bool:
+        if _load_qt() is None:
+            return False
+        try:
+            return callable(_IDA_IS_IDAQ) and _IDA_IS_IDAQ() is True
+        except Exception:
+            return False
+
+    @classmethod
+    def shown(cls) -> typing.Optional["SigMakerDialog"]:
+        return cls._instance
+
+    @classmethod
+    def show(cls, plugin: "SigMakerPlugin") -> typing.Optional["SigMakerDialog"]:
+        if not cls.available():
+            return None
+        if cls._instance is not None and cls._instance._dialog is not None:
+            cls._instance._dialog.raise_()
+            cls._instance._dialog.activateWindow()
+            return cls._instance
+        QtWidgets, QtGui, QtCore = _load_qt()
+        modal = cls(plugin)
+        dialog = QtWidgets.QDialog()
+        dialog.setWindowTitle("SigMaker")
+        attr = getattr(QtCore.Qt, "WA_DeleteOnClose", None)
+        if attr is None:
+            attr = QtCore.Qt.WidgetAttribute.WA_DeleteOnClose
+        dialog.setAttribute(attr)
+        modal._content.build(dialog)
+        dialog.finished.connect(modal._content._search_timer.stop)
+        dialog.finished.connect(modal._content._stop_editor)
+        owner = weakref.ref(modal)
+        dialog.finished.connect(lambda *_: cls._clear(owner()))
+        dialog.destroyed.connect(lambda *_: cls._clear(owner()))
+        dialog.resize(640, 320 if plugin._recent.entries() else 190)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        modal._dialog = dialog
+        cls._instance = modal
+        return modal
+
+    @classmethod
+    def _clear(cls, instance) -> None:
+        if cls._instance is instance:
+            cls._instance = None
+
+    def show_rows(self, status_text: str, rows) -> None:
+        self._content.show_rows(status_text, rows)
+
+    def show_signature_result(
+        self, result: "GeneratedSignature", settings: "SigMakerSettings",
+        *, unchecked_range: bool = False,
+    ) -> None:
+        self._content.show_signature_result(result, settings, unchecked_range=unchecked_range)
+
+    def focus_search(self) -> None:
+        self._content.focus_search()
+
+
+class SigMakerSearchDialog:
+    """Focused search surface: input, live count, jumpable matches only."""
+
+    _instance: typing.Optional["SigMakerSearchDialog"] = None
+
+    def __init__(self, plugin: "SigMakerPlugin") -> None:
+        self._plugin = plugin
+        self._dialog = None
+        self._content = SigMakerContent(plugin, search_only=True)
+
+    @classmethod
+    def shown(cls) -> typing.Optional["SigMakerSearchDialog"]:
+        return cls._instance
+
+    @classmethod
+    def show(
+        cls, plugin: "SigMakerPlugin"
+    ) -> typing.Optional["SigMakerSearchDialog"]:
+        if not SigMakerDialog.available():
+            return None
+        if cls._instance is not None and cls._instance._dialog is not None:
+            cls._instance._dialog.raise_()
+            cls._instance._dialog.activateWindow()
+            return cls._instance
+        QtWidgets, QtGui, QtCore = _load_qt()
+        instance = cls(plugin)
+        dialog = QtWidgets.QDialog()
+        dialog.setWindowTitle("SigMaker search")
+        attr = getattr(QtCore.Qt, "WA_DeleteOnClose", None)
+        if attr is None:
+            attr = QtCore.Qt.WidgetAttribute.WA_DeleteOnClose
+        dialog.setAttribute(attr)
+        instance._content.build(dialog)
+        dialog.finished.connect(instance._content._search_timer.stop)
+        owner = weakref.ref(instance)
+        dialog.finished.connect(lambda *_: cls._clear(owner()))
+        dialog.destroyed.connect(lambda *_: cls._clear(owner()))
+        dialog.resize(560, 360)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        instance._dialog = dialog
+        cls._instance = instance
+        return instance
+
+    @classmethod
+    def _clear(cls, instance) -> None:
+        if cls._instance is instance:
+            cls._instance = None
+
+    def focus_search(self) -> None:
+        self._content.focus_search()

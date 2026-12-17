@@ -35,16 +35,9 @@ TEST_DIR = pathlib.Path(__file__).parent
 sys.path.insert(0, TEST_DIR.as_posix())
 
 # Use a context manager to patch sys.modules before importing sigmaker
-_ida_allins = types.ModuleType("ida_allins")
-_ida_allins.ARM_movl = 80
 with patch.dict(
-    "sys.modules",
-    {
-        "idaapi": MagicMock(Form=object, plugin_t=object, UI_Hooks=object),
-        "idc": MagicMock(),
-        "ida_allins": _ida_allins,
-        "ida_registry": MagicMock(),
-    },
+    sys.modules,
+    idaapi=MagicMock(Form=object, plugin_t=object, UI_Hooks=object, ARM_movl=80),
 ):
     import sigmaker
 
@@ -8557,7 +8550,7 @@ class TestOperandWildcardSelection(unittest.TestCase):
         found, off, length = self._run(
             4,
             [self._Op(ia.o_imm, 0, 0)],
-            itype=_ida_allins.ARM_movl,
+            itype=sigmaker.idaapi.ARM_movl,
         )
         self.assertTrue(found)
         self.assertEqual((off, length), (0, 4))
@@ -8571,7 +8564,7 @@ class TestOperandWildcardSelection(unittest.TestCase):
         found, off, length = self._run(
             4,
             [self._Op(ia.o_imm, 0, 0)],
-            itype=_ida_allins.ARM_movl,
+            itype=sigmaker.idaapi.ARM_movl,
         )
         self.assertTrue(found)
         self.assertEqual((off, length), (0, 4))
@@ -8583,7 +8576,7 @@ class TestOperandWildcardSelection(unittest.TestCase):
         found, _, _ = self._run(
             4,
             [self._Op(ia.o_imm, 0, 0)],
-            itype=_ida_allins.ARM_movl,
+            itype=sigmaker.idaapi.ARM_movl,
         )
         self.assertTrue(found)
         ia.get_flags.assert_called_once_with(0x1000)
@@ -8598,7 +8591,7 @@ class TestOperandWildcardSelection(unittest.TestCase):
         found, _, _ = self._run(
             4,
             [self._Op(ia.o_imm, 0, 0)],
-            itype=_ida_allins.ARM_movl,
+            itype=sigmaker.idaapi.ARM_movl,
         )
         self.assertFalse(found)
 
@@ -8611,7 +8604,7 @@ class TestOperandWildcardSelection(unittest.TestCase):
             found, _, _ = self._run(
                 4,
                 [self._Op(ia.o_imm, 0, 0)],
-                itype=_ida_allins.ARM_movl,
+                itype=sigmaker.idaapi.ARM_movl,
             )
         self.assertFalse(found)
         ia.get_sreg.assert_not_called()

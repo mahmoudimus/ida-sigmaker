@@ -84,9 +84,6 @@ class TestHCLIPackaging(unittest.TestCase):
             "sigmaker": installed,
             "sigmaker._speedups": None,
             "idaapi": MagicMock(Form=object, plugin_t=object, UI_Hooks=object),
-            "ida_registry": MagicMock(),
-            "idc": MagicMock(),
-            "ida_allins": types.ModuleType("ida_allins"),
         }
         original_path = sys.path.copy()
         with patch.dict(sys.modules, modules):

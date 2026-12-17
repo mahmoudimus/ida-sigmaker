@@ -5,10 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-with patch.dict(
-    sys.modules,
-    {name: MagicMock() for name in ("idaapi", "ida_allins", "ida_registry", "idc")},
-):
+with patch.dict(sys.modules, idaapi=MagicMock()):
     import sigmaker as sm
 
 
@@ -16,11 +13,9 @@ class TestInstructionGroups(unittest.TestCase):
     def setUp(self):
         self.items = {}
         self.api = api = MagicMock()
-        self.idc = MagicMock()
-        for name, module in (("idaapi", api), ("idc", self.idc)):
-            mock = patch.object(sm, name, module)
-            mock.start()
-            self.addCleanup(mock.stop)
+        mock = patch.object(sm, "idaapi", api)
+        mock.start()
+        self.addCleanup(mock.stop)
         api.ph_get_id.return_value = api.PLFM_ARM
         api.inf_is_64bit.return_value = False
         api.inf_is_be.return_value = False
@@ -34,13 +29,27 @@ class TestInstructionGroups(unittest.TestCase):
         api.insn_t.side_effect = list
         api.decode_insn.side_effect = self.decode
         api.get_bytes.side_effect = lambda ea, size: self.items[ea][0]
-        self.idc.print_insn_mnem.side_effect = lambda ea: self.items[ea][1]
-        self.idc.print_operand.side_effect = lambda ea, i: self.items[ea][2][i][0]
+        api.ua_mnem.side_effect = lambda ea: self.items[ea][1]
+        api.print_operand.side_effect = lambda ea, i: self.items[ea][2][i][0]
+        api.tag_remove.side_effect = lambda text: text
 
     def decode(self, insn, ea):
         raw, _, ops = self.items[ea]
         insn.extend(SimpleNamespace(type=kind, offb=off) for _, kind, off in ops)
         return len(raw)
+
+    def test_instruction_text_strips_tags_and_skips_missing_operands(self):
+        tagged = "\x01!R0\x02!"
+        self.items[0] = (
+            bytes.fromhex("0100a0e3"),
+            None,
+            ((tagged, self.api.o_reg, 0), (None, self.api.o_imm, 0)),
+        )
+        self.api.tag_remove.side_effect = {tagged: "R0"}.__getitem__
+        group = sm._decode_group(0, 0, 4)
+        self.assertEqual(group.mnemonic, "")
+        self.assertEqual(group.operands, ("R0",))
+        self.api.tag_remove.assert_called_once_with(tagged)
 
     def test_mixed_arm_and_thumb_at_item_addresses(self):
         self.items[0] = (

@@ -49,8 +49,8 @@ def embedded(*, stripped=False, probe=False):
         module.__name__: module,
         "idaapi": api,
         "ida_registry": None,
-        "idc": MagicMock(),
-        "ida_allins": types.ModuleType("ida_allins"),
+        "idc": None,
+        "ida_allins": None,
         "sigmaker._speedups": None,
     }
     imports = set()

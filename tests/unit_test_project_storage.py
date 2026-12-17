@@ -4,18 +4,12 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import types
 import unittest
 from unittest.mock import MagicMock, patch
 
 with patch.dict(
     sys.modules,
-    {
-        "idaapi": MagicMock(Form=object, plugin_t=object, UI_Hooks=object),
-        "ida_allins": types.ModuleType("ida_allins"),
-        "ida_registry": MagicMock(),
-        "idc": MagicMock(),
-    },
+    idaapi=MagicMock(Form=object, plugin_t=object, UI_Hooks=object),
 ):
     import sigmaker as sm
 
@@ -37,7 +31,7 @@ class ProjectStorageTests(unittest.TestCase):
     def test_noncreating_read_and_explicit_write(self):
         nodes = MagicMock()
         node = nodes.netnode.return_value
-        with patch.dict(sys.modules, ida_netnode=nodes):
+        with patch.object(sm, "idaapi", nodes):
             node.getblob.return_value = None
             self.assertIsNone(sm._load_idb_project())
             nodes.netnode.assert_called_once_with(sm._PROJECT_NODE, 0, False)

@@ -44,10 +44,7 @@ class QtTests(unittest.TestCase):
             source = Path(__file__).resolve().parents[1] / "src/sigmaker/__init__.py"
         spec = importlib.util.spec_from_file_location("qt_sigmaker", source)
         cls.sm = importlib.util.module_from_spec(spec)
-        mocks = {
-            name: MagicMock()
-            for name in ("idaapi", "ida_allins", "ida_registry", "idc")
-        }
+        mocks = {"idaapi": MagicMock()}
         mocks["idaapi"].plugin_t = object
         mocks["idaapi"].get_kernel_version.return_value = KERNEL
         mocks["idaapi"].get_first_seg.return_value = None

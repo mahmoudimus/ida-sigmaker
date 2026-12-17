@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
 
-with patch.dict("sys.modules", {"idaapi": MagicMock(), "idc": MagicMock()}):
+with patch.dict("sys.modules", {"idaapi": MagicMock()}):
     import sigmaker
 
 

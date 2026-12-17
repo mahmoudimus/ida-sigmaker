@@ -30,9 +30,7 @@ import types
 import typing
 import weakref
 
-import ida_allins
 import idaapi
-import idc
 
 _IDA_IS_IDAQ = getattr(idaapi, "is_idaq", None)
 _IDA_WARNING = getattr(idaapi, "warning", None)
@@ -2091,7 +2089,7 @@ def _is_arm_thumb_movl_immediate(evaluation: _OperandEvaluation) -> bool:
     instructions, so this precise instruction-and-mode exception requires
     whole-instruction coverage while ordinary ARM literals remain exact.
     """
-    if evaluation.instruction.itype != ida_allins.ARM_movl:
+    if evaluation.instruction.itype != idaapi.ARM_movl:
         return False
     if evaluation.is_offset():
         return False
@@ -5948,23 +5946,17 @@ _PROJECT_TIMEOUT = 120.0
 
 
 def _project_idb_path() -> str:
-    import ida_loader
-
-    return ida_loader.get_path(ida_loader.PATH_TYPE_IDB) or ""
+    return idaapi.get_path(idaapi.PATH_TYPE_IDB) or ""
 
 
 def _load_idb_project() -> _SignatureProject | None:
-    import ida_netnode
-
-    data = ida_netnode.netnode(_PROJECT_NODE, 0, False).getblob(0, "P")
+    data = idaapi.netnode(_PROJECT_NODE, 0, False).getblob(0, "P")
     return _SignatureProject.from_bytes(bytes(data)) if data else None
 
 
 def _save_idb_project(project: _SignatureProject) -> None:
-    import ida_netnode
-
     data = project.to_bytes()
-    if not ida_netnode.netnode(_PROJECT_NODE, 0, True).setblob(data, 0, "P"):
+    if not idaapi.netnode(_PROJECT_NODE, 0, True).setblob(data, 0, "P"):
         raise OSError("Could not save the project in this IDB.")
 
 
@@ -6026,13 +6018,13 @@ _PROJECT_HELPER = (
 import sys, pathlib
 try:
     import idapro
-    import ida_netnode
+    import idaapi
 except ImportError:
     sys.exit(2)
 if idapro.open_database(sys.argv[1], False) != 0:
     sys.exit(3)
 try:
-    data = ida_netnode.netnode(%r, 0, False).getblob(0, "P")
+    data = idaapi.netnode(%r, 0, False).getblob(0, "P")
     if not data:
         sys.exit(4)
     pathlib.Path(sys.argv[2]).write_bytes(data)
@@ -6889,7 +6881,8 @@ def _decode_group(ea: int, offset: int, size: int) -> _InstructionGroup | None:
     for index, op in enumerate(insn):
         if op.type == idaapi.o_void:
             break
-        text = idc.print_operand(ea, index)
+        operand = idaapi.print_operand(ea, index)
+        text = idaapi.tag_remove(operand) if operand else ""
         if text:
             operands.append(text)
             ops.append(op)
@@ -6905,7 +6898,7 @@ def _decode_group(ea: int, offset: int, size: int) -> _InstructionGroup | None:
     return _InstructionGroup(
         offset,
         size,
-        idc.print_insn_mnem(ea),
+        idaapi.ua_mnem(ea) or "",
         tuple(operands),
         tuple(tuple(offset + i for i in sorted(span)) for span in spans),
         mode,

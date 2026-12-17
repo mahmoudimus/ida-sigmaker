@@ -7,10 +7,7 @@ from unittest.mock import MagicMock, patch
 
 with patch.dict(
     sys.modules,
-    {
-        key: MagicMock(Form=object, plugin_t=object, UI_Hooks=object)
-        for key in ("idaapi", "ida_registry", "ida_allins", "idc")
-    },
+    idaapi=MagicMock(Form=object, plugin_t=object, UI_Hooks=object),
 ):
     import sigmaker as sm
 

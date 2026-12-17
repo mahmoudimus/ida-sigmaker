@@ -97,12 +97,8 @@ class _ProjectCache:
 
     @staticmethod
     def revision():
-        counter = getattr(idaapi, "inf_get_database_change_count", None)
-        if counter is None:
-            with contextlib.suppress(ImportError):
-                from ida_ida import inf_get_database_change_count as counter
         try:
-            value = counter() if counter else None
+            value = idaapi.inf_get_database_change_count()
             return value if type(value) is int else None
         except Exception:
             return None
@@ -123,22 +119,20 @@ class _ProjectCache:
         if self.database_hooks is not None:
             return True
         try:
-            from ida_idp import IDB_Hooks, IDP_Hooks
-
             if not all(
                 callable(getattr(base, event, None))
                 for base, event in (
-                    (IDB_Hooks, "byte_patched"),
-                    (IDB_Hooks, "closebase"),
-                    (IDP_Hooks, "ev_replaying_undo"),
-                    (IDP_Hooks, "ev_ending_undo"),
+                    (idaapi.IDB_Hooks, "byte_patched"),
+                    (idaapi.IDB_Hooks, "closebase"),
+                    (idaapi.IDP_Hooks, "ev_replaying_undo"),
+                    (idaapi.IDP_Hooks, "ev_ending_undo"),
                 )
             ):
                 return False
 
             cache = self
 
-            class DatabaseHooks(IDB_Hooks):
+            class DatabaseHooks(idaapi.IDB_Hooks):
                 def changed(self, *_):
                     cache.invalidate()
 
@@ -148,7 +142,7 @@ class _ProjectCache:
                 segment_added = segment_deleted = segment_moved = changed
                 segment_start_changed = segment_end_changed = changed
 
-            class UndoHooks(IDP_Hooks):
+            class UndoHooks(idaapi.IDP_Hooks):
                 def ev_replaying_undo(self, *_):
                     cache.invalidate()
                     return 0

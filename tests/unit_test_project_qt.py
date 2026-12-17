@@ -1,6 +1,5 @@
 """Offscreen Project interaction checks with a simulated IDA database."""
 
-import sys
 import threading
 import unittest
 from contextlib import ExitStack
@@ -62,10 +61,7 @@ class ProjectTests(unittest.TestCase):
         self.hooks = IDBHooks
         self.undo_hooks = IDPHooks
         stack.enter_context(
-            patch.dict(
-                sys.modules,
-                ida_idp=SimpleNamespace(IDB_Hooks=IDBHooks, IDP_Hooks=IDPHooks),
-            )
+            patch.multiple(sm.idaapi, IDB_Hooks=IDBHooks, IDP_Hooks=IDPHooks)
         )
         self.debugger = stack.enter_context(
             patch.object(sm.idaapi, "is_debugger_on", return_value=False)

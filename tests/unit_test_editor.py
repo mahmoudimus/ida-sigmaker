@@ -28,9 +28,7 @@ class EditorTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / "src/sigmaker/__init__.py"
         spec = importlib.util.spec_from_file_location("editor_sigmaker", path)
         cls.sm = importlib.util.module_from_spec(spec)
-        mocks = {
-            k: MagicMock() for k in ("idaapi", "ida_allins", "ida_registry", "idc")
-        }
+        mocks = {"idaapi": MagicMock()}
         mocks["idaapi"].get_kernel_version.return_value = (
             "9.2" if W.__name__.startswith("PySide6") else "9.1"
         )

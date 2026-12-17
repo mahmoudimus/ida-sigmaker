@@ -185,10 +185,53 @@ class ProjectTests(unittest.TestCase):
             self.undo_hooks.hook.call_count, self.undo_hooks.unhook.call_count
         )
 
-    def test_disabled_cache_streams_without_stale_results(self):
-        with patch.object(self.sm, "_PROJECT_CACHE_LIMIT", 3):
+    def change_cache_limit(self, limit):
+        sm = self.sm
+
+        def edit(store):
+            store.save(sm.SigMakerSettings(project_cache_mib=limit))
+            return True
+
+        with patch.object(sm, "SettingsForm", SimpleNamespace(edit=edit)), patch.object(
+            sm.SigMakerDialog, "shown", return_value=SimpleNamespace(_content=self.ui)
+        ):
+            sm.SigMakerPlugin._action_settings(self.ui._plugin)
+
+    def test_cache_limit_counts_segment_bytes_in_mib(self):
+        self.data.extend(bytes(2 * 1024**2 - len(self.data)))
+        segment = SimpleNamespace(start_ea=256, end_ea=256 + len(self.data))
+        with patch.object(self.sm.idaapi, "get_first_seg", return_value=segment):
+            self.change_cache_limit(2)
+            self.resolve()
+            snapshot = self.page.byte_snapshot
+            self.assertIsNotNone(snapshot)
+            self.change_cache_limit(4)
+            self.assertIs(self.page.byte_snapshot, snapshot)
+            self.change_cache_limit(1)
+            self.assertIsNone(self.page.byte_snapshot)
             self.resolve()
             self.assertIsNone(self.page.byte_snapshot)
+
+    def test_limit_change_evicts_and_prevents_late_publication(self):
+        self.resolve()
+        self.assertIsNotNone(self.page.byte_snapshot)
+        self.page.refresh()
+        self.change_cache_limit(0)
+        self.assertIsNone(self.page.byte_snapshot)
+        self.finish()
+        self.assertIsNone(self.page.byte_snapshot)
+        self.assertEqual(len(self.page.rows), 2)
+        self.resolve()
+        self.assertIsNone(self.page.byte_snapshot)
+        self.change_cache_limit(256)
+        self.resolve()
+        self.assertIsNotNone(self.page.byte_snapshot)
+
+    def test_disabled_cache_streams_without_stale_results(self):
+        self.change_cache_limit(0)
+        self.resolve()
+        self.assertIsNone(self.page.byte_snapshot)
+        self.change_cache_limit(128)
         self.resolve()
         self.debugger.return_value = True
         self.data[0] = 0

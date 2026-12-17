@@ -288,6 +288,16 @@ best exact run is very common can be substantially slower without SIMD.
 
 Project reads small sections of the database on IDA's main thread and scans
 the copied bytes in a Qt worker. No separate Taskr installation is required.
+In **Settings → Project cache (MiB, 0 = off)**, choose how many MiB of segment
+bytes Project may retain after a complete scan. The default is **128 MiB**.
+Set **0** to disable caching. Lowering the limit drops snapshots that no
+longer fit. Closing the window or database clears the cache.
+Repeat scans check the database
+revision and segment layout, then rescan the bytes and look up current names.
+Larger databases, active debugging sessions and hosts without the required
+change notifications use live reads. Applying renames and exporting a rename
+script always recheck live bytes.
+
 Choose **Cancel resolution** to discard the pending results and keep the
 previous review. If the database changes during a scan, resolve again.
 Project stops at the second match for each signature and shows **Ambiguous (2+)**.

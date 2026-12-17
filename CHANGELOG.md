@@ -9,7 +9,7 @@ All notable user-visible changes to this plugin are documented here. The format 
 - **Ctrl-Alt-S** opens or focuses SigMaker. **Ctrl-Alt-F** opens Search. Assign a shortcut to **Signature at cursor** in IDA to generate and copy in one step. The Create menu keeps cursor, function, xref and selection actions together. Settings persist across sessions.
 - Inspect one output format at a time and switch formats without rerunning generation. Search keeps its own results. Recent signatures remain available during the session.
 - Project scans copied bytes in a background worker and supports cancellation. Project marks a signature ambiguous after two matches. Search and the Python search APIs still return every match.
-- The native scanner releases the Python GIL for immutable byte buffers. Project uses the Python scanner when an older extension lacks this capability.
+- Project reuses unchanged segment bytes across scans. The cache limit defaults to 128 MiB and can be changed in Settings or set to 0 to disable caching. Rename and script preflight always read the database again.
 
 ### Added
 
@@ -27,7 +27,6 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 - ARM64 scans skip lane-mask construction when a vector contains no candidates. Exact patterns with matching first and last bytes can use a different interior byte to filter candidates in repeated padding.
 - The native scanner releases the Python GIL when scanning immutable bytes or contiguous views backed by bytes. Mutable buffers retain the GIL.
-
 
 ## [1.17.1] - 2026-12-15
 

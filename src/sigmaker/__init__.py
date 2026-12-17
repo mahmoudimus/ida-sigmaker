@@ -1128,6 +1128,7 @@ class Action(enum.IntEnum):
 
 
 _SETTINGS_UNSET_MASK = -1
+_MAX_CACHE_MIB = 2**31 - 1  # Signed decimal input in the IDA settings form.
 
 
 @dataclasses.dataclass
@@ -1156,6 +1157,7 @@ class SigMakerSettings:
     wildcard_struct_offsets: bool = False
     wildcard_register_fields: bool = False
     show_operands: bool = False
+    project_cache_mib: int = 128
 
     def with_policy(self, policy: "WildcardPolicy") -> "SigMakerSettings":
         return dataclasses.replace(
@@ -1192,6 +1194,10 @@ class SigMakerSettings:
             if field.name not in payload:
                 continue
             value = payload[field.name]
+            if field.name == "project_cache_mib" and (
+                type(value) is not int or not 0 <= value <= _MAX_CACHE_MIB
+            ):
+                continue
             if field.name == "preferred_format":
                 try:
                     value = SignatureType(value)
@@ -5091,9 +5097,6 @@ def _project_snapshot(ea: int, end: int, tail: bytes, background: bool) -> bytes
     return b"".join(blocks)
 
 
-_PROJECT_CACHE_LIMIT = 128 * 1024 * 1024
-
-
 def _project_segments() -> typing.Iterator[tuple[int, int]]:
     seg = idaapi.get_first_seg()
     previous_end = None
@@ -5114,6 +5117,9 @@ class _ProjectSnapshot:
     layout: tuple[tuple[int, int], ...]
     blocks: dict[int, bytes] = dataclasses.field(default_factory=dict)
     complete: bool = False
+
+    def fits(self, limit):
+        return limit > 0 and sum(end - start for start, end in self.layout) <= limit
 
     def read(self, ea, end, tail):
         if not self.complete:
@@ -7494,6 +7500,7 @@ class _ProjectPage:
         )
         self.job = self.token = None
         self.byte_snapshot = self.job_snapshot = None
+        self.cache_limit = 0
         self.snapshot_hooks = self.undo_hooks = None
         self.generation = 0
         self.scanning = False
@@ -7723,11 +7730,20 @@ class _ProjectPage:
         except Exception:
             return False
 
+    def set_cache_limit(self, mib):
+        self.cache_limit = mib * 1024**2
+        if self.byte_snapshot and not self.byte_snapshot.fits(self.cache_limit):
+            self.byte_snapshot = None
+
     def prepare_snapshot(self, reuse):
         # byte_patched alone misses put_bytes and revert_byte. The revision
         # counter alone may be restored by undo or reused on IDB reopen.
-        if not (reuse and self.start_revision is not None
-                and self.static_database() and self.watch_database()):
+        if reuse:
+            self.set_cache_limit(self.host._plugin._settings_store.load().project_cache_mib)
+        if not (
+            reuse and self.cache_limit > 0 and self.start_revision is not None
+            and self.static_database() and self.watch_database()
+        ):
             self.byte_snapshot = None
             return None
         layout = tuple(_project_segments())
@@ -7735,9 +7751,8 @@ class _ProjectPage:
         if existing and existing.revision == self.start_revision and existing.layout == layout:
             return existing
         self.byte_snapshot = None
-        if sum(end - start for start, end in layout) <= _PROJECT_CACHE_LIMIT:
-            return _ProjectSnapshot(self.start_revision, layout)
-        return None
+        snapshot = _ProjectSnapshot(self.start_revision, layout)
+        return snapshot if snapshot.fits(self.cache_limit) else None
 
     def unchanged(self):
         return (
@@ -7852,7 +7867,11 @@ class _ProjectPage:
                 complete = self.complete
                 self.abort()
                 complete(*done.value)
-                if snapshot and snapshot.complete and self.start_generation == self.generation:
+                # A settings change during the scan can lower the retention limit.
+                if (
+                    snapshot and snapshot.complete and snapshot.fits(self.cache_limit)
+                    and self.start_generation == self.generation
+                ):
                     self.byte_snapshot = snapshot
                 return
             if self.job is not job:
@@ -9104,6 +9123,7 @@ Limits and prompts:
 <#Stop after reaching X bytes when generating a single signature#Max single signature length:{nMaxSingle}>
 <#Stop after reaching X bytes when generating xref signatures#Max xref signature length:{nMaxXref}>
 <#Seconds before the first 'Continue?' prompt fires; -1 disables it#Prompt interval (seconds):{nPromptInterval}>
+<#Keep complete snapshots up to this size in memory. Larger databases use live reads.#Project cache (MiB, 0 = off):{nProjectCacheMiB}>
 <#Show periodic 'Continue?' prompts while generating#Enable continue prompt:{cEnablePrompt}>
 <#When canceling a unique-signature search, output the partial signature with match count#Output partial signature on cancel:{cOutputPartial}>{cPromptGroup}>
 """
@@ -9126,6 +9146,7 @@ Limits and prompts:
             "nMaxSingle": F.NumericInput(tp=F.FT_DEC),
             "nMaxXref": F.NumericInput(tp=F.FT_DEC),
             "nPromptInterval": F.NumericInput(tp=F.FT_DEC),
+            "nProjectCacheMiB": F.NumericInput(tp=F.FT_DEC),
             "bOperandTypes": F.ButtonInput(self._on_operand_types),
         }
         super().__init__(form_text, self.controls)
@@ -9161,8 +9182,12 @@ Limits and prompts:
         form.nMaxSingle.value = settings.max_single_signature_length
         form.nMaxXref.value = settings.max_xref_signature_length
         form.nPromptInterval.value = settings.prompt_interval
+        form.nProjectCacheMiB.value = settings.project_cache_mib
 
         ok = form.Execute()
+        while ok == 1 and not 0 <= form.nProjectCacheMiB.value <= _MAX_CACHE_MIB:
+            idaapi.warning(f"Enter a Project cache size from 0 to {_MAX_CACHE_MIB} MiB.")
+            ok = form.Execute()
         if ok == 1:
             store.save(
                 dataclasses.replace(
@@ -9180,6 +9205,7 @@ Limits and prompts:
                     max_single_signature_length=int(form.nMaxSingle.value),
                     max_xref_signature_length=int(form.nMaxXref.value),
                     prompt_interval=int(form.nPromptInterval.value),
+                    project_cache_mib=int(form.nProjectCacheMiB.value),
                 )
             )
             if form._pending_settings.wildcard_policy_mask != _SETTINGS_UNSET_MASK:
@@ -9495,9 +9521,13 @@ class SigMakerPlugin(idaapi.plugin_t):
         previous_scope = self._settings_store.load().scope_to_segment
         if not SettingsForm.edit(self._settings_store):
             return
-        scope = self._settings_store.load().scope_to_segment
+        settings = self._settings_store.load()
+        main = SigMakerDialog.shown()
+        if main is not None:
+            main._content._project_page.set_cache_limit(settings.project_cache_mib)
+        scope = settings.scope_to_segment
         if scope != previous_scope:
-            for surface in (SigMakerDialog.shown(), SigMakerSearchDialog.shown()):
+            for surface in (main, SigMakerSearchDialog.shown()):
                 if surface is not None:
                     surface._content._segment_only.setChecked(scope)
 

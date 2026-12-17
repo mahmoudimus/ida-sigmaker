@@ -9550,6 +9550,7 @@ class TestOperandSettings(CoveredUnitTest):
                 for name in (
                     "cQualityGroup", "cScopeGroup", "cPromptGroup", "rPreferredFormat",
                     "nPrintTopX", "nMaxSingle", "nMaxXref", "nPromptInterval",
+                    "nProjectCacheMiB",
                 ):
                     setattr(self, name, MagicMock())
 
@@ -9560,6 +9561,8 @@ class TestOperandSettings(CoveredUnitTest):
                 pass
 
             def Execute(self):
+                assert self.nProjectCacheMiB.value == 128
+                self.nProjectCacheMiB.value = 512
                 self._on_operand_types()
                 return accepted
 
@@ -9576,7 +9579,9 @@ class TestOperandSettings(CoveredUnitTest):
                 child.return_value.Execute.side_effect = accept_child
                 self.assertEqual(Parent.edit(store), bool(accepted))
                 self.assertEqual(
-                    store.load(), before.with_policy(edited) if accepted else before
+                    store.load(),
+                    dataclasses.replace(before.with_policy(edited), project_cache_mib=512)
+                    if accepted else before,
                 )
                 self.assertEqual(
                     sigmaker.WildcardPolicy.current(), edited if accepted else original
@@ -9601,6 +9606,16 @@ class TestOperandSettings(CoveredUnitTest):
 
 
 class TestSettingsStores(CoveredUnitTest):
+    def test_project_cache_limit_round_trip_and_legacy_defaults(self):
+        settings = sigmaker.SigMakerSettings
+        for limit in (0, 256, 4096):
+            saved = settings(project_cache_mib=limit)
+            self.assertEqual(settings.from_json(saved.to_json()), saved)
+        for value in (None, -1, True, 1.5, "32", 2**32):
+            raw = json.dumps({"project_cache_mib": value, "show_operands": True})
+            self.assertEqual(settings.from_json(raw), settings(show_operands=True))
+        self.assertEqual(settings.from_json("{}").project_cache_mib, 128)
+
     def test_in_memory_store_round_trip_returns_copies(self):
         store = sigmaker.InMemorySettingsStore()
         s = sigmaker.SigMakerSettings(print_top_x=8)

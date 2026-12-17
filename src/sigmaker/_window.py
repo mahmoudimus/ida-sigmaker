@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import pathlib
 import typing
 import weakref
 
@@ -31,6 +32,10 @@ from . import (
 )
 from ._editor import _SignatureEditor
 from ._project_ui import _ProjectPage
+
+
+# The standalone builder embeds the same PNG shipped in the package.
+_ABOUT_LOGO = None
 
 
 class SigMakerContent:
@@ -96,32 +101,78 @@ class SigMakerContent:
         self._build_search(outer if self._search_only else W.QVBoxLayout(search), container)
 
     def _show_about(self):
-        W, _, C = self._qt
+        W, G, C = self._qt
         dialog = W.QDialog(self._tabs)
         dialog.setObjectName("sigmakerAbout")
         dialog.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.setWindowTitle("About SigMaker")
         layout = W.QVBoxLayout(dialog)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(16)
-        content = W.QLabel()
-        content.setTextFormat(C.Qt.TextFormat.RichText)
-        content.setTextInteractionFlags(C.Qt.TextInteractionFlag.TextBrowserInteraction)
-        content.setOpenExternalLinks(True)
-        content.setText(
-            f"<h2>SigMaker {PLUGIN_VERSION}</h2>"
-            "By Mahmoud Abdelkader<br>"
-            f'<a href="https://github.com/{PLUGIN_AUTHOR}">@{PLUGIN_AUTHOR}</a>'
-            ' &nbsp;·&nbsp; <a href="https://mahmoudimus.com">mahmoudimus.com</a>'
-            "<h3>Shoutouts</h3>"
-            '<table cellspacing="0" cellpadding="4">'
-            '<tr><th align="left">Tester</th><th align="left">Contribution</th></tr>'
-            '<tr><td><a href="https://github.com/AceSLS">@AceSLS</a>&nbsp;&nbsp;</td>'
-            "<td>Tested the Project workflow across builds</td></tr></table>"
+        layout.setContentsMargins(18, 18, 18, 14)
+        layout.setSpacing(14)
+        logo_width = 108
+        column_gap = 18
+
+        def link(text, url):
+            label = W.QLabel(f'<a href="{url}">{text}</a>')
+            label.setTextInteractionFlags(C.Qt.TextInteractionFlag.TextBrowserInteraction)
+            label.setOpenExternalLinks(True)
+            return label
+
+        header = W.QHBoxLayout()
+        header.setSpacing(column_gap)
+        pixmap = G.QPixmap()
+        if _ABOUT_LOGO:
+            pixmap.loadFromData(C.QByteArray.fromBase64(_ABOUT_LOGO))
+        else:
+            pixmap.load(str(pathlib.Path(__file__).with_name("about.png")))
+        if not pixmap.isNull():
+            logo = W.QLabel()
+            logo.setObjectName("aboutLogo")
+            scale = dialog.devicePixelRatioF()
+            pixmap = pixmap.scaledToWidth(
+                round(logo_width * scale), C.Qt.TransformationMode.SmoothTransformation
+            )
+            pixmap.setDevicePixelRatio(scale)
+            logo.setPixmap(pixmap)
+            header.addWidget(logo)
+
+        details = W.QGridLayout()
+        details.setHorizontalSpacing(16)
+        details.setVerticalSpacing(5)
+        heading = W.QLabel(f"<big><b>SigMaker</b></big> &nbsp; v{PLUGIN_VERSION}")
+        heading.setTextInteractionFlags(C.Qt.TextInteractionFlag.TextSelectableByMouse)
+        details.addWidget(heading, 0, 0, 1, 2)
+        github = f"https://github.com/{PLUGIN_AUTHOR}"
+        links = (
+            ("Author", "Mahmoud Abdelkader", github),
+            ("Website", "mahmoudimus.com", "https://mahmoudimus.com"),
+            ("Source", f"{PLUGIN_AUTHOR}/ida-sigmaker", github + "/ida-sigmaker"),
         )
-        layout.addWidget(content)
-        buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(dialog.reject)
+        for row, (name, text, url) in enumerate(links, 1):
+            details.addWidget(W.QLabel(name), row, 0)
+            details.addWidget(link(text, url), row, 1)
+        details.setColumnStretch(1, 1)
+        header.addLayout(details, 1)
+        layout.addLayout(header)
+
+        line = W.QFrame()
+        line.setFrameShape(W.QFrame.Shape.HLine)
+        line.setForegroundRole(G.QPalette.ColorRole.Mid)
+        layout.addWidget(line)
+        credits = W.QGridLayout()
+        credits.setHorizontalSpacing(column_gap)
+        credits.setVerticalSpacing(7)
+        credits.setColumnMinimumWidth(0, logo_width)
+        credits.setColumnStretch(1, 1)
+        credits.addWidget(W.QLabel("<b>Shoutouts</b>"), 0, 0, 1, 2)
+        for column, title in enumerate(("Tester", "Contribution")):
+            credits.addWidget(W.QLabel(f"<small><b>{title}</b></small>"), 1, column)
+        credits.addWidget(link("@AceSLS", "https://github.com/AceSLS"), 2, 0)
+        credits.addWidget(W.QLabel("Tested the Project workflow across builds"), 2, 1)
+        layout.addLayout(credits)
+
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok)
+        buttons.accepted.connect(dialog.accept)
         layout.addWidget(buttons)
         dialog.open()
 

@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import base64
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "sigmaker"
@@ -51,6 +52,9 @@ def build_standalone() -> str:
             if node.module not in UI_MODULES or node.module in exports:
                 raise ValueError(f"Unexpected UI import: {ast.unparse(node)}")
             body = _ui_body(node.module, exports, shared_imports)
+            if node.module == "_window":
+                logo = base64.b64encode((PACKAGE / "about.png").read_bytes())
+                body = body.replace("_ABOUT_LOGO = None", f"_ABOUT_LOGO = {logo!r}")
             _check_import(node, exports)
             start, end = node.lineno - 1, node.end_lineno
             lines[start:end] = [body + "\n\n"] + [""] * (end - start - 1)

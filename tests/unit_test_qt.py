@@ -75,18 +75,27 @@ class QtTests(unittest.TestCase):
         about.click()
         box = self.ui._tabs.findChild(W.QDialog, "sigmakerAbout")
         self.assertTrue(box.isVisible())
-        content = box.findChild(W.QLabel)
-        self.assertTrue(content.openExternalLinks())
-        html = content.text()
-        self.assertIn(self.sm.PLUGIN_VERSION, html)
-        self.assertIn("Mahmoud Abdelkader", html)
-        self.assertIn('href="https://github.com/mahmoudimus">@mahmoudimus</a>', html)
-        self.assertIn('href="https://mahmoudimus.com">mahmoudimus.com</a>', html)
-        table = html.split("<table", 1)[1].split("</table>", 1)[0]
-        self.assertIn('href="https://github.com/AceSLS">@AceSLS</a>', table)
-        self.assertIn("Tester", table)
-        self.assertIn("Project", table)
-        box.accept()
+        logo = box.findChild(W.QLabel, "aboutLogo")
+        self.assertIsNotNone(logo)
+        self.assertFalse(logo.pixmap().isNull())
+        labels = box.findChildren(W.QLabel)
+        text = " ".join(label.text() for label in labels)
+        self.assertIn(self.sm.PLUGIN_VERSION, text)
+        self.assertIn("Mahmoud Abdelkader", text)
+        links = " ".join(label.text() for label in labels if label.openExternalLinks())
+        for url in (
+            "https://github.com/mahmoudimus",
+            "https://mahmoudimus.com",
+            "https://github.com/mahmoudimus/ida-sigmaker",
+            "https://github.com/AceSLS",
+        ):
+            self.assertIn(f'href="{url}"', links)
+        self.assertIn("@AceSLS", links)
+        self.assertIn("Tester", text)
+        self.assertIn("Contribution", text)
+        self.assertIn("Project", text)
+        box.findChild(W.QPushButton).click()
+        self.assertFalse(box.isVisible())
         settings.click()
         self.ui._plugin._action_settings.assert_called_once_with()
 

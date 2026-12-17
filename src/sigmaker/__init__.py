@@ -31,7 +31,6 @@ import typing
 import weakref
 
 import ida_allins
-import ida_registry
 import idaapi
 import idc
 
@@ -1286,7 +1285,7 @@ class RegistrySettingsStore:
 
     def load(self) -> SigMakerSettings:
         try:
-            raw = ida_registry.reg_read_string(self.value_name)
+            raw = idaapi.reg_read_string(self.value_name)
         except Exception:
             return SigMakerSettings()
         if not raw or not isinstance(raw, str):
@@ -1295,7 +1294,7 @@ class RegistrySettingsStore:
 
     def save(self, settings: SigMakerSettings) -> None:
         try:
-            ida_registry.reg_write_string(self.value_name, settings.to_json())
+            idaapi.reg_write_string(self.value_name, settings.to_json())
         except Exception:
             LOGGER.warning("Could not persist SigMaker settings", exc_info=True)
 
@@ -6625,7 +6624,7 @@ class _PseudocodeView:
         if not eas:
             return None
         start_ea = min(eas)
-        end_ea = int(idc.get_item_end(max(eas)))
+        end_ea = int(idaapi.get_item_end(max(eas)))
         if end_ea <= start_ea:
             return None
         return start_ea, end_ea
@@ -7941,8 +7940,8 @@ class SigMakerPlugin(idaapi.plugin_t):
             start_ea = p0.at.toea()
             end_ea = p1.at.toea()
             if start_ea == end_ea:
-                start_ea = idc.get_item_head(start_ea)
-                end_ea = idc.get_item_end(start_ea)
+                start_ea = idaapi.get_item_head(start_ea)
+                end_ea = idaapi.get_item_end(start_ea)
                 return start_ea, end_ea
 
         start_ea = idaapi.get_screen_ea()
@@ -7957,7 +7956,7 @@ class SigMakerPlugin(idaapi.plugin_t):
             )
             end_ea = None
         if end_ea is None:
-            end_ea = idc.get_item_end(start_ea)
+            end_ea = idaapi.get_item_end(start_ea)
             idaapi.msg(f"No end address selected, using line end: 0x{end_ea:X}")
 
         return start_ea, end_ea

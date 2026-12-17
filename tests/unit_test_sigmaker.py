@@ -9192,7 +9192,7 @@ class TestPseudocodeSelection(unittest.TestCase):
         self._select(0, 1)
         cfunc = _FakeCfunc(["aa", "bb"], {("aa", 0): 0x1010, ("bb", 0): 0x1000})
         with patch.object(
-            sigmaker.idc, "get_item_end", MagicMock(return_value=0x1014)
+            sigmaker.idaapi, "get_item_end", MagicMock(return_value=0x1014)
         ) as get_item_end:
             self.assertEqual(
                 self._view(cfunc).selection_range(),
@@ -9217,7 +9217,7 @@ class TestPseudocodeSelection(unittest.TestCase):
         self._select(0, 0)
         cfunc = _FakeCfunc(["aa"], {("aa", 0): 0x1000})
         with patch.object(
-            sigmaker.idc, "get_item_end", MagicMock(return_value=0x1000)
+            sigmaker.idaapi, "get_item_end", MagicMock(return_value=0x1000)
         ):
             self.assertIsNone(
                 self._view(cfunc).selection_range()
@@ -9626,7 +9626,7 @@ class TestSettingsStores(CoveredUnitTest):
 
     def test_registry_store_round_trip(self):
         fake = _FakeRegistry()
-        with patch.object(sigmaker, "ida_registry", fake):
+        with patch.object(sigmaker, "idaapi", fake):
             store = sigmaker.RegistrySettingsStore()
             s = sigmaker.SigMakerSettings(scope_to_segment=True, print_top_x=2)
             store.save(s)
@@ -9634,7 +9634,7 @@ class TestSettingsStores(CoveredUnitTest):
             self.assertEqual(store.load(), s)
 
     def test_registry_store_missing_value_gives_defaults(self):
-        with patch.object(sigmaker, "ida_registry", _FakeRegistry()):
+        with patch.object(sigmaker, "idaapi", _FakeRegistry()):
             self.assertEqual(
                 sigmaker.RegistrySettingsStore().load(),
                 sigmaker.SigMakerSettings(),
@@ -9643,7 +9643,7 @@ class TestSettingsStores(CoveredUnitTest):
     def test_registry_store_corrupt_json_gives_defaults(self):
         fake = _FakeRegistry()
         fake.values["SigMakerSettings.v1"] = "{corrupt"
-        with patch.object(sigmaker, "ida_registry", fake):
+        with patch.object(sigmaker, "idaapi", fake):
             self.assertEqual(
                 sigmaker.RegistrySettingsStore().load(),
                 sigmaker.SigMakerSettings(),
@@ -9652,7 +9652,7 @@ class TestSettingsStores(CoveredUnitTest):
     def test_registry_store_read_error_gives_defaults(self):
         fake = _FakeRegistry()
         fake.raise_on_read = True
-        with patch.object(sigmaker, "ida_registry", fake):
+        with patch.object(sigmaker, "idaapi", fake):
             self.assertEqual(
                 sigmaker.RegistrySettingsStore().load(),
                 sigmaker.SigMakerSettings(),
@@ -9661,7 +9661,7 @@ class TestSettingsStores(CoveredUnitTest):
     def test_registry_store_write_error_does_not_raise(self):
         fake = _FakeRegistry()
         fake.raise_on_write = True
-        with patch.object(sigmaker, "ida_registry", fake):
+        with patch.object(sigmaker, "idaapi", fake):
             sigmaker.RegistrySettingsStore().save(sigmaker.SigMakerSettings())
 
 

@@ -326,8 +326,13 @@ format, operand wildcard rules, default segment scope, signature length limits
 and prompts. Use **Operand types…** to choose which operand types SigMaker can
 wildcard. SigMaker saves preferences, including **Show operands**, as JSON
 in IDA's registry under `SigMakerSettings.v1`. These preferences apply across
-IDA databases. **Recent** keeps up to ten signatures in memory for the current
-session. SigMaker does not create or require a SQLite database.
+IDA databases. On macOS and Linux, IDA normally stores them in
+[`~/.idapro/ida.reg`](https://python.docs.hex-rays.com/ida_registry/index.html).
+On Windows, IDA uses the Windows registry.
+
+**Save to IDB** stores the project in the current database. **Recent** keeps
+up to ten signatures in memory for the current session. SigMaker does not
+create or require a SQLite database.
 
 ## Performance
 

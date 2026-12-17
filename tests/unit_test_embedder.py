@@ -48,7 +48,7 @@ def embedded(*, stripped=False, probe=False):
     modules = {
         module.__name__: module,
         "idaapi": api,
-        "ida_registry": MagicMock(),
+        "ida_registry": None,
         "idc": MagicMock(),
         "ida_allins": types.ModuleType("ida_allins"),
         "sigmaker._speedups": None,
@@ -103,9 +103,9 @@ def embedded(*, stripped=False, probe=False):
             effect.assert_not_called()
         if probe is not None:
             api.warning.assert_not_called()
-        if modules["ida_registry"].mock_calls:
-            raise AssertionError("Library calls accessed the IDA registry")
         for name in (
+            "reg_read_string",
+            "reg_write_string",
             "user_cancelled",
             "show_wait_box",
             "hide_wait_box",

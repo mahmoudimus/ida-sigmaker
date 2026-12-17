@@ -107,6 +107,16 @@ class ProjectTests(unittest.TestCase):
         self.assertIs(self.page.project, project or self.project, self.page.note.text())
         return [row.matches for row in self.page.rows]
 
+    def test_project_guidance_follows_the_workflow(self):
+        page = self.page
+        self.assertIn("Add to project", page.empty.text())
+        with self.assertRaisesRegex(ValueError, "Player::Tick"):
+            page.append("bad-name", "AA BB")
+        self.resolve()
+        page.review.click()
+        self.finish()
+        self.assertIn("Apply", page.note.text())
+
     def test_footer_tracks_pattern_edges_through_import_and_review(self):
         page = self.page
 

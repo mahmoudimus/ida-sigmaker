@@ -66,6 +66,24 @@ class QtTests(unittest.TestCase):
         self.dialog.show()
         self.app.processEvents()
 
+    def test_about_credits_project_tester_and_keeps_settings_accessible(self):
+        W = self.ui._qt[0]
+        corner = self.ui._tabs.cornerWidget()
+        buttons = {b.text(): b for b in corner.findChildren(W.QToolButton)}
+        about, settings = buttons["About…"], buttons["Settings…"]
+        self.assertLess(about.geometry().right(), settings.geometry().left())
+        about.click()
+        box = self.ui._tabs.findChild(W.QMessageBox)
+        self.assertTrue(box.isVisible())
+        self.assertIn("SigMaker", box.text())
+        self.assertIn(self.sm.PLUGIN_VERSION, box.text())
+        self.assertIn("Mahmoud Abdelkader", box.text())
+        self.assertIn("@AceSLS", box.informativeText())
+        self.assertIn("testing the Project workflow", box.informativeText())
+        box.accept()
+        settings.click()
+        self.ui._plugin._action_settings.assert_called_once_with()
+
     def test_editor_scope_tracks_original_segment_until_query_changes(self):
         sm, ui = self.sm, self.ui
         sm.idaapi.get_screen_ea.return_value = 0x5000

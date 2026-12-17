@@ -260,7 +260,7 @@ class _ProjectPage:
         self.title.setFont(font)
         layout.addWidget(self.title)
         self.empty = host._label(
-            "Bring signatures forward from a previous build or start with a named table."
+            "Choose Add to project… in Create, or import signatures from a previous build."
         )
         layout.addWidget(self.empty)
         line = bar()
@@ -563,11 +563,14 @@ class _ProjectPage:
                 "Import replaces the session only. Save to this IDB separately.",
             )
         if self.reviewing:
-            return f"Rename preview · {build}", "Only unique, conflict-free matches can be renamed."
+            return (
+                f"Rename preview · {build}",
+                "Review the checked names, then choose Apply to rename them in this IDB.",
+            )
         if not current:
             return (
                 f"No project saved in this IDB · {build} · {arch}",
-                "Review matches before saving anything to this database.",
+                "Import previews the matches. No names change until you review and apply them.",
             )
         message = "Saved in this IDB." if self.saved else "Session only. Closing this IDB clears the working copy."
         return f"{self.short(current.name)} · {build} · {arch}", message
@@ -722,7 +725,7 @@ class _ProjectPage:
     def append(self, name, pattern):
         if not _PROJECT_NAME.fullmatch(name):
             raise ValueError(
-                "Use a name like ParseHeader, with letters, digits and underscores."
+                "Use a name like ParseHeader or Player::Tick."
             )
         _, build, arch = self.key
         entries = self.project.entries if self.project else ()
@@ -736,7 +739,7 @@ class _ProjectPage:
         text, ok = self.host._qt[0].QInputDialog.getMultiLineText(
             self.widget,
             "Named signature table",
-            "One per line, e.g. ParseHeader = 48 8B ? 90",
+            "One per line, e.g. Player::Tick = 48 8B ? 90",
             self.project.table() if self.project else "",
         )
         if ok:

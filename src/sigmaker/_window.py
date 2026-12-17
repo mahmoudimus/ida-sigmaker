@@ -11,6 +11,7 @@ import idaapi
 from . import (
     Clipboard,
     GeneratedSignature,
+    PLUGIN_AUTHOR,
     PLUGIN_VERSION,
     SIMD_SPEEDUP_AVAILABLE,
     SearchResults,
@@ -75,15 +76,39 @@ class SigMakerContent:
             self._project_page = _ProjectPage(self, project)
             if isinstance(container, W.QDialog):
                 container.finished.connect(self._project_page.close)
+            corner = W.QWidget()
+            tools = W.QHBoxLayout(corner)
+            tools.setContentsMargins(0, 0, 0, 0)
+            tools.setSpacing(4)
+            about = W.QToolButton()
+            about.setText("About…")
+            about.clicked.connect(self._show_about)
+            tools.addWidget(about)
             settings = W.QToolButton()
             settings.setText("Settings…")
             simd = "SIMD" if SIMD_SPEEDUP_AVAILABLE else "no SIMD"
             settings.setToolTip(f"SigMaker v{PLUGIN_VERSION} · {simd}")
             settings.clicked.connect(lambda: self._plugin._action_settings())
-            self._tabs.setCornerWidget(settings)
+            tools.addWidget(settings)
+            self._tabs.setCornerWidget(corner)
             self._build_create(W.QVBoxLayout(create))
             self._tabs.currentChanged.connect(self._page_changed)
         self._build_search(outer if self._search_only else W.QVBoxLayout(search), container)
+
+    def _show_about(self):
+        W, _, C = self._qt
+        dialog = W.QMessageBox(self._tabs)
+        dialog.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("About SigMaker")
+        dialog.setTextFormat(C.Qt.TextFormat.RichText)
+        dialog.setText(
+            f"<b>SigMaker {PLUGIN_VERSION}</b><br>"
+            f"By Mahmoud Abdelkader (@{PLUGIN_AUTHOR})"
+        )
+        dialog.setInformativeText(
+            "Thanks to @AceSLS for testing the Project workflow across builds."
+        )
+        dialog.open()
 
     def _label(self, text):
         W, _, C = self._qt

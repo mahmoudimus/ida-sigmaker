@@ -63,6 +63,10 @@ jobs:
             - uses: actions/setup-python@v5
               with:
                   python-version: "3.11"
+            - name: Install Qt runtime libraries
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0
             - name: Install isolated Qt binding
               run: |
                   python -m venv "$RUNNER_TEMP/qt"

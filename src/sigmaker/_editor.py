@@ -11,7 +11,6 @@ from . import (
     Signature,
     SignatureByte,
     SignatureSearcher,
-    SignatureType,
     UIServices,
     _FORMAT_LABELS,
     _SEARCH_DEBOUNCE_MS,
@@ -104,14 +103,14 @@ class _SignatureEditor:
         tools.addWidget(self.undo)
         tools.addWidget(self.reset)
         choices = row()
-        self.formats = []
+        self.formats = {}
         self._buttons = W.QButtonGroup(self.widget)
         for fmt, label in _FORMAT_LABELS.items():
             button = self._button(label, lambda fmt=fmt: self._format(fmt))
             button.setCheckable(True)
             self._buttons.addButton(button)
             choices.addWidget(button)
-            self.formats.append(button)
+            self.formats[fmt] = button
         choices.addStretch()
         self.output = W.QPlainTextEdit()
         self.output.setReadOnly(True)
@@ -415,7 +414,7 @@ class _SignatureEditor:
 
     def _format(self, fmt):
         self._fmt = fmt
-        self.formats[list(SignatureType).index(fmt)].setChecked(True)
+        self.formats[fmt].setChecked(True)
         self._text = format(self._signature, fmt.value)
         preview = self._text if len(self._text) <= 8192 else self._text[:8192] + "…"
         self.output.setPlainText(preview)

@@ -7097,6 +7097,18 @@ class SettingsForm(idaapi.Form):
     def __init__(self, store: "SettingsStore") -> None:
         F = idaapi.Form
         self._pending_settings = store.load()
+        format_controls = {
+            SignatureType.IDA: ("rIDASig", "Example - E8 ? ? ? ? 45 33 F6"),
+            SignatureType.x64Dbg: ("rx64DbgSig", "Example - E8 ?? ?? ?? ?? 45 33 F6"),
+            SignatureType.Mask: ("rByteArrayMaskSig", "C byte array plus x/? string mask"),
+            SignatureType.BitMask: ("rRawBytesBitmaskSig", "C byte array plus bitmask"),
+        }
+        # IDA returns the radio index in declaration order (SignatureType.at).
+        names, choices = [], []
+        for fmt in SignatureType:
+            name, hint = format_controls[fmt]
+            names.append(name)
+            choices.append(f"<#{hint}#{_FORMAT_LABELS[fmt]}:{{{name}}}>")
         form_text = """BUTTON YES* OK
 BUTTON CANCEL Cancel
 SigMaker Settings
@@ -7111,10 +7123,7 @@ Scope:
 <#Scope uniqueness and search to the segment containing the anchor#Limit to containing segment:{cScopeSegment}>{cScopeGroup}>
 
 Preferred output format (all formats are always printed; this one goes to the clipboard):
-<#Example - E8 ? ? ? ? 45 33 F6#IDA:{rIDASig}>
-<#Example - E8 ?? ?? ?? ?? 45 33 F6#x64Dbg:{rx64DbgSig}>
-<#C byte array plus x/? string mask#C (mask):{rByteArrayMaskSig}>
-<#C byte array plus bitmask#C (bitmask):{rRawBytesBitmaskSig}>{rPreferredFormat}>
+%s{rPreferredFormat}>
 
 Limits and prompts:
 <#Print top X shortest signatures when generating xref signatures#Top X xref signatures:{nPrintTopX}>
@@ -7124,7 +7133,7 @@ Limits and prompts:
 <#Keep complete snapshots up to this size in memory. Larger databases use live reads.#Project cache (MiB, 0 = off):{nProjectCacheMiB}>
 <#Show periodic 'Continue?' prompts while generating#Enable continue prompt:{cEnablePrompt}>
 <#When canceling a unique-signature search, output the partial signature with match count#Output partial signature on cancel:{cOutputPartial}>{cPromptGroup}>
-"""
+""" % "\n".join(choices)
         self.controls = {
             "FormChangeCb": F.FormChangeCb(self.OnFormChange),
             "cQualityGroup": F.ChkGroupControl(
@@ -7132,14 +7141,7 @@ Limits and prompts:
             ),
             "cScopeGroup": F.ChkGroupControl(("cContinueOutside", "cScopeSegment")),
             "cPromptGroup": F.ChkGroupControl(("cEnablePrompt", "cOutputPartial")),
-            "rPreferredFormat": F.RadGroupControl(
-                (
-                    "rIDASig",
-                    "rx64DbgSig",
-                    "rByteArrayMaskSig",
-                    "rRawBytesBitmaskSig",
-                )
-            ),
+            "rPreferredFormat": F.RadGroupControl(tuple(names)),
             "nPrintTopX": F.NumericInput(tp=F.FT_DEC),
             "nMaxSingle": F.NumericInput(tp=F.FT_DEC),
             "nMaxXref": F.NumericInput(tp=F.FT_DEC),
@@ -7645,10 +7647,9 @@ class SigMakerPlugin(idaapi.plugin_t):
         """Print every format except the preferred one under the main line."""
         if not result.signature or result.status != GenerationStatus.UNIQUE:
             return
-        for label, text in render_all_formats(result.signature):
-            if label == _FORMAT_LABELS[cfg.output_format]:
-                continue
-            idaapi.msg(f"  {label}: {text}\n")
+        for fmt, label in _FORMAT_LABELS.items():
+            if fmt != cfg.output_format:
+                idaapi.msg(f"  {label}: {format(result.signature, fmt.value)}\n")
 
     def _run_with_ui(self, fn, cfg: SigMakerConfig) -> None:
         """Install interactive UI services and normalize error reporting."""

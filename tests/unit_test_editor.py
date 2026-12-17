@@ -81,7 +81,7 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(e.text(), initial)
         self.assertEqual(self.app.clipboard().text(), "unchanged")
         for button, (label, value) in zip(
-            e.formats, self.sm.render_all_formats(self.result.signature)
+            e.formats.values(), self.sm.render_all_formats(self.result.signature)
         ):
             self.assertEqual(button.text(), label)
             button.click()

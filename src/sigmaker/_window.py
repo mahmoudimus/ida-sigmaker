@@ -515,19 +515,17 @@ class SigMakerContent:
             self._editor.stop()
 
 
-class SigMakerDialog:
-    """The SigMaker window: a floating dialog hosting SigMakerContent.
+class _FloatingDialog:
+    """Each dialog type owns one window until IDA or the user closes it."""
 
-    Esc dismisses it. Results publish into it only while it is open; the
-    create verbs never open UI on their own.
-    """
-
-    _instance: typing.Optional["SigMakerDialog"] = None
+    _instance = None
+    _title: str
+    _search_only: bool
 
     def __init__(self, plugin: "SigMakerPlugin") -> None:
         self._plugin = plugin
         self._dialog = None
-        self._content = SigMakerContent(plugin)
+        self._content = SigMakerContent(plugin, search_only=self._search_only)
 
     @classmethod
     def available(cls) -> bool:
@@ -539,95 +537,35 @@ class SigMakerDialog:
             return False
 
     @classmethod
-    def shown(cls) -> typing.Optional["SigMakerDialog"]:
+    def shown(cls) -> typing.Optional["_FloatingDialog"]:
         return cls._instance
 
     @classmethod
-    def show(cls, plugin: "SigMakerPlugin") -> typing.Optional["SigMakerDialog"]:
+    def show(cls, plugin: "SigMakerPlugin") -> typing.Optional["_FloatingDialog"]:
         if not cls.available():
             return None
         if cls._instance is not None and cls._instance._dialog is not None:
             cls._instance._dialog.raise_()
             cls._instance._dialog.activateWindow()
             return cls._instance
-        QtWidgets, QtGui, QtCore = _load_qt()
-        modal = cls(plugin)
-        dialog = QtWidgets.QDialog()
-        dialog.setWindowTitle("SigMaker")
-        attr = getattr(QtCore.Qt, "WA_DeleteOnClose", None)
-        if attr is None:
-            attr = QtCore.Qt.WidgetAttribute.WA_DeleteOnClose
-        dialog.setAttribute(attr)
-        modal._content.build(dialog)
-        dialog.finished.connect(modal._content._search_timer.stop)
-        dialog.finished.connect(modal._content._stop_editor)
-        owner = weakref.ref(modal)
-        dialog.finished.connect(lambda *_: cls._clear(owner()))
-        dialog.destroyed.connect(lambda *_: cls._clear(owner()))
-        dialog.resize(640, 320 if plugin._recent.entries() else 190)
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
-        modal._dialog = dialog
-        cls._instance = modal
-        return modal
-
-    @classmethod
-    def _clear(cls, instance) -> None:
-        if cls._instance is instance:
-            cls._instance = None
-
-    def show_rows(self, status_text: str, rows) -> None:
-        self._content.show_rows(status_text, rows)
-
-    def show_signature_result(
-        self, result: "GeneratedSignature", settings: "SigMakerSettings",
-        *, unchecked_range: bool = False,
-    ) -> None:
-        self._content.show_signature_result(result, settings, unchecked_range=unchecked_range)
-
-    def focus_search(self) -> None:
-        self._content.focus_search()
-
-
-class SigMakerSearchDialog:
-    """Focused search surface: input, live count, jumpable matches only."""
-
-    _instance: typing.Optional["SigMakerSearchDialog"] = None
-
-    def __init__(self, plugin: "SigMakerPlugin") -> None:
-        self._plugin = plugin
-        self._dialog = None
-        self._content = SigMakerContent(plugin, search_only=True)
-
-    @classmethod
-    def shown(cls) -> typing.Optional["SigMakerSearchDialog"]:
-        return cls._instance
-
-    @classmethod
-    def show(
-        cls, plugin: "SigMakerPlugin"
-    ) -> typing.Optional["SigMakerSearchDialog"]:
-        if not SigMakerDialog.available():
-            return None
-        if cls._instance is not None and cls._instance._dialog is not None:
-            cls._instance._dialog.raise_()
-            cls._instance._dialog.activateWindow()
-            return cls._instance
-        QtWidgets, QtGui, QtCore = _load_qt()
+        QtWidgets, _, QtCore = _load_qt()
         instance = cls(plugin)
         dialog = QtWidgets.QDialog()
-        dialog.setWindowTitle("SigMaker search")
+        dialog.setWindowTitle(cls._title)
         attr = getattr(QtCore.Qt, "WA_DeleteOnClose", None)
         if attr is None:
             attr = QtCore.Qt.WidgetAttribute.WA_DeleteOnClose
         dialog.setAttribute(attr)
         instance._content.build(dialog)
         dialog.finished.connect(instance._content._search_timer.stop)
+        dialog.finished.connect(instance._content._stop_editor)
         owner = weakref.ref(instance)
         dialog.finished.connect(lambda *_: cls._clear(owner()))
         dialog.destroyed.connect(lambda *_: cls._clear(owner()))
-        dialog.resize(560, 360)
+        if cls._search_only:
+            dialog.resize(560, 360)
+        else:
+            dialog.resize(640, 320 if plugin._recent.entries() else 190)
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
@@ -642,3 +580,26 @@ class SigMakerSearchDialog:
 
     def focus_search(self) -> None:
         self._content.focus_search()
+
+
+class SigMakerDialog(_FloatingDialog):
+    """Main window. Generation only publishes results while this is open."""
+
+    _title = "SigMaker"
+    _search_only = False
+
+    def show_rows(self, status_text: str, rows) -> None:
+        self._content.show_rows(status_text, rows)
+
+    def show_signature_result(
+        self, result: "GeneratedSignature", settings: "SigMakerSettings",
+        *, unchecked_range: bool = False,
+    ) -> None:
+        self._content.show_signature_result(result, settings, unchecked_range=unchecked_range)
+
+
+class SigMakerSearchDialog(_FloatingDialog):
+    """Focused search surface with a match list."""
+
+    _title = "SigMaker search"
+    _search_only = True

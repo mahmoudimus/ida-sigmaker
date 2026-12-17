@@ -162,6 +162,28 @@ class QtTests(unittest.TestCase):
             ui._generate.click()
             ui._plugin._action_create_cursor.assert_called_once_with()
 
+    def test_floating_windows_reuse_and_close_independently(self):
+        sm = self.sm
+        plugin = self.ui._plugin
+        window = sm if self.standalone else sm._window
+        with patch.object(window, "_IDA_IS_IDAQ", return_value=True):
+            main = sm.SigMakerDialog.show(plugin)
+            search = sm.SigMakerSearchDialog.show(plugin)
+            self.assertIs(sm.SigMakerDialog.show(plugin), main)
+            self.assertIs(sm.SigMakerSearchDialog.show(plugin), search)
+            self.assertIsNot(main, search)
+            self.assertIsNone(search._content._tabs)
+            search._dialog.close()
+            self.assertIsNone(sm.SigMakerSearchDialog.shown())
+            self.assertIs(sm.SigMakerDialog.shown(), main)
+            replacement = sm.SigMakerSearchDialog.show(plugin)
+            self.addCleanup(replacement._dialog.close)
+            self.assertIsNot(replacement, search)
+            main._dialog.close()
+            self.app.processEvents()
+            self.assertIsNone(sm.SigMakerDialog.shown())
+            self.assertIs(sm.SigMakerSearchDialog.shown(), replacement)
+
     def test_empty_window_hides_history_and_grows_for_search(self):
         sm = self.sm
         self.ui._plugin._recent = sm.RecentSignatures()

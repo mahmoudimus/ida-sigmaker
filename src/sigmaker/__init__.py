@@ -3336,6 +3336,12 @@ class RangeSignatureGenerator:
         Raises:
             UserCanceledError: If user cancels via progress reporter
         """
+        sig = self._untrimmed(start_ea, end_ea, cfg)
+        sig.trim_signature()
+        return sig
+
+    def _untrimmed(self, start_ea: int, end_ea: int, cfg: SigMakerConfig) -> Signature:
+        """Preserve trailing wildcard operands for exact function chunks."""
         sig = Signature()
 
         # Handle pure data ranges
@@ -3366,7 +3372,6 @@ class RangeSignatureGenerator:
                 walker.cursor, remaining_bytes, is_wildcard=False
             )
 
-        sig.trim_signature()
         return sig
 
 
@@ -3509,6 +3514,50 @@ class SignatureMaker:
         generator = self._create_generator(for_range=True, progress_reporter=progress_reporter)
         sig = generator.generate(start_ea, end, cfg)
         return GeneratedSignature(sig)
+
+
+def _function_ranges(pfn) -> tuple[tuple[int, int], ...]:
+    """Keep the entry first and every IDA tail separate, even if shared."""
+    entry = (int(pfn.start_ea), int(pfn.end_ea))
+    try:
+        ranges = sorted(
+            (int(chunk.start_ea), int(chunk.end_ea))
+            for chunk in idaapi.func_tail_iterator_t(pfn)
+        )
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        raise Unexpected("Cannot enumerate function chunks") from exc
+    if entry not in ranges or len(ranges) != pfn.tailqty + 1:
+        raise Unexpected("Incomplete function chunk list")
+    previous_end = 0
+    for start, end in ranges:
+        if start < previous_end or end <= start or end >= idaapi.BADADDR:
+            raise Unexpected("Invalid or overlapping function chunks")
+        previous_end = end
+    ranges.remove(entry)
+    return (entry, *ranges)
+
+
+def _function_signatures(pfn, cfg: SigMakerConfig) -> tuple[GeneratedSignature, ...]:
+    """Build one exact, unchecked pattern per range before publishing any."""
+    generator = RangeSignatureGenerator(InstructionProcessor(OperandProcessor()))
+    results = []
+    with _cfg_policy_scope(cfg):
+        for start, end in _function_ranges(pfn):
+            if idaapi_user_canceled():
+                raise UserCanceledError("Function generation canceled")
+            size = end - start
+            # IDA may fill undefined bytes with zero, even on a full-length read.
+            data = idaapi.get_bytes_and_mask(start, size)
+            if not data or len(data[0]) != size:
+                raise Unexpected(f"Unreadable function chunk at {start:#x}")
+            required = (1 << size) - 1
+            if (int.from_bytes(data[1], "little") & required) != required:
+                raise Unexpected(f"Unreadable function chunk at {start:#x}")
+            signature = generator._untrimmed(start, end, cfg)
+            if len(signature) != size:
+                raise Unexpected(f"Incomplete function chunk at {start:#x}")
+            results.append(GeneratedSignature(signature, Match(start)))
+    return tuple(results)
 
 
 class _XrefSearchBuffers:
@@ -7292,6 +7341,8 @@ class SigMakerPlugin(idaapi.plugin_t):
 
     ACTION_CREATE_CURSOR: str = "pysigmaker:create_cursor"
     ACTION_CREATE_FUNCTION: str = "pysigmaker:create_function"
+    ACTION_FUNCTION_ENTRY: str = "pysigmaker:function_entry"
+    ACTION_ENTIRE_FUNCTION: str = "pysigmaker:entire_function"
     ACTION_CREATE_XREFS: str = "pysigmaker:create_xrefs"
     ACTION_COPY_SELECTION: str = "pysigmaker:copy_selection"
     ACTION_SEARCH: str = "pysigmaker:search"
@@ -7322,6 +7373,8 @@ class SigMakerPlugin(idaapi.plugin_t):
                 (
                     self.ACTION_CREATE_CURSOR,
                     self.ACTION_CREATE_FUNCTION,
+                    self.ACTION_FUNCTION_ENTRY,
+                    self.ACTION_ENTIRE_FUNCTION,
                     self.ACTION_CREATE_XREFS,
                     self.ACTION_COPY_SELECTION,
                     None,
@@ -7381,10 +7434,26 @@ class SigMakerPlugin(idaapi.plugin_t):
             ),
             (
                 self.ACTION_CREATE_FUNCTION,
-                "Signature for function",
+                "Shortest unique in function",
                 None,
                 "Shortest unique signature inside the current function.",
                 self._action_create_function,
+                False,
+            ),
+            (
+                self.ACTION_FUNCTION_ENTRY,
+                "From function entry",
+                None,
+                "Grow a unique signature from the function start.",
+                self._action_function_entry,
+                False,
+            ),
+            (
+                self.ACTION_ENTIRE_FUNCTION,
+                "Entire function",
+                None,
+                "Generate a complete signature for each function chunk.",
+                self._action_entire_function,
                 False,
             ),
             (
@@ -7544,6 +7613,16 @@ class SigMakerPlugin(idaapi.plugin_t):
         self._run_with_ui(self._run_find_function_sig, settings.to_config())
         self._append_settings_line(settings)
 
+    def _action_function_entry(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_function_entry, settings.to_config())
+        self._append_settings_line(settings)
+
+    def _action_entire_function(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_entire_function, settings.to_config())
+        self._append_settings_line(settings)
+
     def _action_create_xrefs(self, ctx=None) -> None:
         settings = self._settings_store.load()
 
@@ -7609,7 +7688,7 @@ class SigMakerPlugin(idaapi.plugin_t):
         idaapi.msg(f"  (settings: {settings_summary(settings)})\n")
 
     def _publish_to_panel(
-        self, result: GeneratedSignature, settings: SigMakerSettings
+        self, result: GeneratedSignature, settings: SigMakerSettings, *, context: str = ""
     ) -> None:
         if (
             result.signature
@@ -7622,7 +7701,10 @@ class SigMakerPlugin(idaapi.plugin_t):
             )
         surface = self._result_surface()
         if surface is not None:
-            surface.show_signature_result(result, settings)
+            if context:
+                surface.show_signature_result(result, settings, context=context)
+            else:
+                surface.show_signature_result(result, settings)
 
     def _publish_range(self, result: GeneratedSignature, start: int) -> None:
         # Selections have an origin for decoding, but no uniqueness guarantee.
@@ -7649,8 +7731,39 @@ class SigMakerPlugin(idaapi.plugin_t):
         with self._action_scope():
             fn(cfg)
 
+    def _do_function_entry(self, cfg: SigMakerConfig) -> None:
+        pfn = idaapi.get_func(idaapi.get_screen_ea())
+        if pfn is None:
+            raise Unexpected("Place cursor inside a function first.")
+        bounded = dataclasses.replace(cfg, continue_outside_of_function=False)
+        self._generate_unique(
+            int(pfn.start_ea), bounded, context="From function entry", end=int(pfn.end_ea)
+        )
+
+    def _do_entire_function(self, cfg: SigMakerConfig) -> None:
+        pfn = idaapi.get_func(idaapi.get_screen_ea())
+        if pfn is None:
+            raise Unexpected("Place cursor inside a function first.")
+        with ProgressDialog("Generating entire function…"):
+            results = _function_signatures(pfn, cfg)
+        if len(results) == 1:
+            results[0].display(cfg)
+            self._print_other_formats(results[0], cfg)
+        else:
+            idaapi.msg("Split function. Each chunk is a separate pattern. Clipboard unchanged.\n")
+            for index, result in enumerate(results, 1):
+                text = format(result.signature, cfg.output_format.value)
+                idaapi.msg(f"Chunk {index}/{len(results)} at {result.address}: {text}\n")
+        surface = self._result_surface()
+        if surface is not None:
+            surface.show_function_chunks(results, self._settings_store.load())
+
     def _do_create_unique(self, cfg: SigMakerConfig) -> None:
-        ea = idaapi.get_screen_ea()
+        self._generate_unique(idaapi.get_screen_ea(), cfg)
+
+    def _generate_unique(
+        self, ea: int, cfg: SigMakerConfig, *, context: str = "", end: int | None = None
+    ) -> None:
         policy = (
             GenerationPolicy.permissive()
             if cfg.output_partial_on_cancel
@@ -7659,9 +7772,11 @@ class SigMakerPlugin(idaapi.plugin_t):
         # ProgressBox inside UniqueSignatureGenerator.generate owns the
         # wait box; no outer wrapper needed.
         signature = SignatureMaker().make_signature(ea, cfg, policy=policy)
+        if end is not None and ea + len(signature.signature) > end:
+            raise Unexpected("Signature exceeds function entry chunk")
         signature.display(cfg)
         self._print_other_formats(signature, cfg)
-        self._publish_to_panel(signature, self._settings_store.load())
+        self._publish_to_panel(signature, self._settings_store.load(), context=context)
 
     def _do_find_xrefs(self, cfg: SigMakerConfig) -> None:
         ea = idaapi.get_screen_ea()
@@ -7707,7 +7822,10 @@ class SigMakerPlugin(idaapi.plugin_t):
 
         result = self._print_shortest_function_signature(pfn, config)
         if result is not None:
-            self._publish_to_panel(result, self._settings_store.load())
+            offset = int(result.address) - int(pfn.start_ea)
+            self._publish_to_panel(
+                result, self._settings_store.load(), context=f"Shortest unique · +{offset:#x}"
+            )
             return
         idaapi.msg(
             f"No unique signature inside function "

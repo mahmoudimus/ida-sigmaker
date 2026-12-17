@@ -9426,6 +9426,119 @@ class _FakeRegistry:
         self.values[name] = value
 
 
+class TestFunctionPatterns(CoveredUnitTest):
+    def setUp(self):
+        self.plugin = sigmaker.SigMakerPlugin()
+        self.plugin._settings_store = sigmaker.InMemorySettingsStore()
+        self.cfg = sigmaker.SigMakerSettings().to_config()
+        self.fn = types.SimpleNamespace(start_ea=32, end_ea=34, tailqty=2)
+        self.api = MagicMock(BADADDR=2**64 - 1)
+        api = patch.object(sigmaker, "idaapi", self.api)
+        api.start()
+        self.addCleanup(api.stop)
+        self.api.get_func.return_value = self.fn
+        self.api.get_screen_ea.return_value = 10
+        self.api.get_bytes_and_mask.return_value = (b"AB", b"\x03")
+        self.api.get_bytes.return_value = b"AB"
+        self.api.is_code.return_value = False
+        self.ranges((32, 34), (50, 52), (10, 12))
+
+    def ranges(self, *ranges):
+        self.api.func_tail_iterator_t.return_value = [
+            types.SimpleNamespace(start_ea=a, end_ea=b) for a, b in ranges
+        ]
+
+    def test_entry_first_and_each_tail_separate(self):
+        with patch.object(sigmaker, "idaapi_user_canceled", return_value=False):
+            results = sigmaker._function_signatures(self.fn, self.cfg)
+        self.assertEqual([int(r.address) for r in results], [32, 10, 50])
+        self.assertEqual([len(r.signature) for r in results], [2, 2, 2])
+        self.assertEqual(
+            [c.args for c in self.api.get_bytes.call_args_list],
+            [(32, 2), (10, 2), (50, 2)],
+        )
+
+    def test_entire_function_keeps_trailing_wildcards_and_copies_once(self):
+        self.fn.tailqty = 0
+        self.ranges((32, 34))
+        self.api.is_code.return_value = True
+
+        class Walker:
+            cursor = 34
+
+            def __iter__(self):
+                return iter([(32, MagicMock(), 2)])
+
+        def append(sig, *args):
+            sig.extend([sigmaker.SignatureByte(0xEB, False), sigmaker.SignatureByte(0, True)])
+
+        with (
+            patch.object(sigmaker, "idaapi_user_canceled", return_value=False),
+            patch.object(sigmaker, "InstructionWalker", return_value=Walker()),
+            patch.object(sigmaker.InstructionProcessor, "append_instruction_to_sig", side_effect=append),
+            patch.object(sigmaker.Clipboard, "set_text") as copy,
+            patch.object(self.plugin, "_result_surface") as surface,
+            patch.object(sigmaker, "ProgressDialog"),
+        ):
+            self.plugin._action_entire_function()
+            copy.assert_called_once_with("EB ?")
+            results, _ = surface.return_value.show_function_chunks.call_args.args
+            self.assertEqual(len(results), 1)
+            self.assertEqual(len(results[0].signature), 2)
+
+    def test_invalid_or_incomplete_enumeration(self):
+        for other in [(33, 36), (10, 12), (44, 44), (8, 4)]:
+            self.ranges((32, 34), (10, 12), other)
+            with self.assertRaises(sigmaker.Unexpected):
+                sigmaker._function_ranges(self.fn)
+        self.ranges((32, 34))
+        with self.assertRaises(sigmaker.Unexpected):
+            sigmaker._function_ranges(self.fn)
+
+    def test_refuse_unreadable_or_overlong_chunk(self):
+        with patch.object(sigmaker, "idaapi_user_canceled", return_value=False):
+            self.api.get_bytes_and_mask.return_value = (b"AB", b"\x01")
+            with self.assertRaises(sigmaker.Unexpected):
+                sigmaker._function_signatures(self.fn, self.cfg)
+            self.api.get_bytes_and_mask.return_value = (b"AB", b"\x03")
+            self.api.get_bytes.return_value = b"ABC"
+            with self.assertRaises(sigmaker.Unexpected):
+                sigmaker._function_signatures(self.fn, self.cfg)
+
+    def test_split_does_not_copy_or_publish_partial_output(self):
+        with (
+            patch.object(sigmaker, "idaapi_user_canceled", return_value=False) as cancel,
+            patch.object(sigmaker.Clipboard, "set_text") as copy,
+            patch.object(self.plugin, "_result_surface") as surface,
+            patch.object(sigmaker, "ProgressDialog"),
+        ):
+            cancel.return_value = True
+            self.plugin._action_entire_function()
+            surface.return_value.show_function_chunks.assert_not_called()
+            cancel.return_value = False
+            self.plugin._action_entire_function()
+            surface.return_value.show_function_chunks.assert_called_once()
+            copy.assert_not_called()
+
+    def test_entry_forces_function_bounds(self):
+        self.cfg.continue_outside_of_function = True
+        with (
+            patch.object(sigmaker.SignatureMaker, "make_signature") as make,
+            patch.object(self.plugin, "_publish_to_panel") as publish,
+            patch.object(self.plugin, "_print_other_formats"),
+        ):
+            make.return_value.signature = [0, 1]
+            self.plugin._do_function_entry(self.cfg)
+            make.return_value.signature = [0, 1, 2]
+            with self.assertRaises(sigmaker.Unexpected):
+                self.plugin._do_function_entry(self.cfg)
+            publish.assert_called_once()
+        self.assertEqual(make.call_args.args[0], 32)
+        self.assertFalse(make.call_args.args[1].continue_outside_of_function)
+        self.assertTrue(self.cfg.continue_outside_of_function)
+        self.assertEqual(publish.call_args.kwargs["context"], "From function entry")
+
+
 class TestPluginWindow(CoveredUnitTest):
     def test_scope_changes_update_both_open_search_controls(self):
         plugin = sigmaker.SigMakerPlugin()
@@ -9504,7 +9617,8 @@ class TestPluginWindow(CoveredUnitTest):
         ):
             plugin.init()
         names = (
-            "create_cursor", "create_function", "create_xrefs", "copy_selection",
+            "create_cursor", "create_function", "function_entry", "entire_function",
+            "create_xrefs", "copy_selection",
             None, "search", None, "settings", "show", None,
             "start_profiling", "stop_profiling",
         )

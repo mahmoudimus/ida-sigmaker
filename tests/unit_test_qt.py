@@ -243,6 +243,74 @@ class QtTests(unittest.TestCase):
             ui._generate.click()
             ui._plugin._action_create_cursor.assert_called_once_with()
 
+    def test_split_function_edits_and_actions_are_local_to_one_chunk(self):
+        sm, ui = self.sm, self.ui
+        settings = sm.SigMakerSettings(scope_to_segment=True)
+        results = tuple(
+            sm.GeneratedSignature(
+                sm.Signature(sm.SignatureByte(n, False) for n in range(start, start + 6)),
+                sm.Match(ea),
+            )
+            for start, ea in ((1, 0x3000), (10, 0x1000))
+        )
+        ui._auto_search_ok = True
+        ui.show_function_chunks(results, settings)
+        picker = ui._chunk_picker
+        editor = ui._editor
+        self.assertFalse(picker.isHidden())
+        self.assertIn("Split function", ui._generation_context.text())
+        self.assertIn("Entry", picker.itemText(0))
+        self.assertIn("0x1000", picker.itemText(1))
+        self.assertIn("6 bytes", picker.itemText(1))
+        self.assertTrue(editor._timer.isActive())
+        editor.cells[0].click()
+        with patch.object(sm.idaapi, "get_func_name", side_effect={
+            0x3000: "Original", 0x1000: "OtherOwner",
+        }.__getitem__):
+            picker.setCurrentIndex(1)
+        self.assertEqual(ui._source.toolTip(), "Original")
+        self.assertIn("0x1000", ui._source.text())
+        self.assertIs(editor, ui._editor)
+        self.assertEqual(editor._scope, 0x1000)
+        self.assertNotIn("Unique", editor.status.text())
+        editor.cells[1].click()
+        tail = "0A ? 0C 0D 0E 0F"
+        editor.copy.click()
+        self.assertEqual(self.app.clipboard().text(), tail)
+        with patch.object(ui, "_find_edited") as find:
+            editor.find.click()
+            find.assert_called_once_with(tail, 0x1000)
+        picker.setCurrentIndex(0)
+        self.assertEqual(editor.text(), "? 02 03 04 05 06")
+        editor.undo.click()
+        self.assertEqual(editor.text(), "01 02 03 04 05 06")
+        picker.setCurrentIndex(1)
+        self.assertEqual(editor.text(), tail)
+        page = ui._project_page
+        with (
+            patch.object(ui._qt[0].QInputDialog, "getText", return_value=("Tail", True)),
+            patch.object(page, "open"),
+            patch.object(page, "database", return_value=page.key),
+            patch.object(page, "append") as append,
+        ):
+            editor.add.click()
+            append.assert_called_once_with("Tail", tail)
+        ui._tabs.setCurrentIndex(0)
+        ui.show_rows("Xrefs", [])
+        self.assertTrue(picker.isHidden())
+        self.assertTrue(ui._generation_context.isHidden())
+        ui._auto_search_ok = False
+        ui.show_function_chunks(results[:1], settings)
+        self.assertTrue(picker.isHidden())
+        self.assertEqual(ui._generation_context.text(), "Entire function")
+        self.assertIn("Find matches", editor.status.text())
+        ui.show_signature_result(results[0], settings, context="Shortest unique · +0x10")
+        self.assertEqual(ui._generation_context.text(), "Shortest unique · +0x10")
+        self.assertIn("Unique", editor.status.text())
+        ui.show_signature_result(results[1], settings)
+        self.assertTrue(ui._generation_context.isHidden())
+        self.assertEqual(editor.text(), "0A 0B 0C 0D 0E 0F")
+
     def test_split_actions_and_xref_activation(self):
         ui = self.ui
         actions = ui._generate.menu().actions()
@@ -251,13 +319,18 @@ class QtTests(unittest.TestCase):
             (
                 "_action_create_cursor",
                 "_action_create_function",
+                "_action_function_entry",
+                "_action_entire_function",
                 "_action_create_xrefs",
                 "_action_copy_selection",
             ),
         ):
             action.trigger()
             getattr(ui._plugin, method).assert_called_once_with()
-        self.assertEqual(len(actions), 4)
+        self.assertEqual([action.text() for action in actions], [
+            "At cursor", "Shortest unique in function", "From function entry",
+            "Entire function", "From cross-references", "From selection",
+        ])
         ui.show_rows("Xrefs", [(0x1200, "0x1200", "2 bytes", "AA CC")])
         ui._copy_button.click()
         self.assertEqual(self.app.clipboard().text(), "AA CC")

@@ -197,12 +197,31 @@ copies your preferred format. To assign your own shortcut, find **Signature
 at cursor** (`pysigmaker:create_cursor`) in IDA's shortcut editor. It has no
 default binding.
 
-On **Create**, the arrow beside the main button opens **At cursor**,
-**In function** (the shortest unique signature in the current function),
-**From xrefs** and **Copy selection**. You can also use the SigMaker submenu
-in the disassembly view. The main button follows the current context. An
-active selection takes priority, followed by references for a data item
-and generation at the cursor for code.
+On **Create**, the main button uses the active selection first, then
+references for a data item or the cursor address for code. Use the arrow
+beside it or the SigMaker submenu in the disassembly view to choose a mode.
+
+| Mode | What it generates |
+| --- | --- |
+| **At cursor** | A pattern starting at the cursor that grows until unique. |
+| **Shortest unique in function** | The shortest unique pattern in the entry chunk. The editor shows its offset from the function entry. If no pattern qualifies, SigMaker tries cross-references. |
+| **From function entry** | A pattern starting at the function entry that grows until unique, without leaving the entry chunk. |
+| **Entire function** | A full-length pattern for each function chunk, even if a shorter prefix is unique. |
+| **From cross-references** | Signatures for instructions that reference the cursor address. |
+| **From selection** | A pattern covering the selected range. |
+
+For **Entire function**, place the cursor anywhere inside the function.
+If IDA defines a single chunk, SigMaker copies the pattern in your preferred
+format. A full-length pattern can still match multiple locations.
+
+For a **Split function**, the selector above the editor lists the entry chunk
+first, then the other chunks in address order. A gap can contain unrelated
+code, so SigMaker never joins the chunks or fills the gap with wildcards.
+It prints each pattern in Output and leaves the clipboard unchanged.
+Switching chunks preserves your wildcard edits. **Copy**, **Find matches**
+and **Add to project** use only the selected chunk. A shared tail can belong
+to several functions, so a match there does not identify a unique owner.
+
 The **Search** tab keeps its matches separate, so you can return to **Create**
 without losing the generated signature.
 
@@ -246,7 +265,7 @@ one database does not establish uniqueness in another build.
 
 ### Finding XREFs
 
-Place the cursor on the target address and choose **From xrefs** from the
+Place the cursor on the target address and choose **From cross-references** from the
 **Create** menu. SigMaker lists the shortest signatures for references to that
 address. Select a row to copy its signature with the copy button, or double-click
 the row to jump to the reference.

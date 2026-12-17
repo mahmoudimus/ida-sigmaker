@@ -154,7 +154,10 @@ class _SignatureEditor:
     def text(self):
         return self._text
 
-    def load(self, result, settings):
+    def edits(self):
+        return self._mask, self._trail, self._fmt
+
+    def load(self, result, settings, *, edits=None, verify_range=False):
         self.stop()
         self._address = int(result.address) if result.address is not None else None
         self._scope = self._address if settings.scope_to_segment else None
@@ -167,10 +170,11 @@ class _SignatureEditor:
         self._initial = frozenset(
             i for i, b in enumerate(result.signature) if b.is_wildcard
         )
-        self._mask = self._initial
-        self._trail = []
+        self._verify_range = verify_range
+        self._mask, self._trail, self._fmt = edits or (
+            self._initial, [], settings.preferred_format
+        )
         self._anchor = None
-        self._fmt = settings.preferred_format
         self.detail.setChecked(getattr(settings, "show_operands", False))
         self._pages = [0]
         self._pager.setVisible(len(self._raw) > self._PAGE_SIZE)
@@ -216,7 +220,7 @@ class _SignatureEditor:
         self._paint()
         self.fit()
 
-    def fit(self):
+    def fit(self, *, grow_only=False):
         """Size the floating dialog for the first result or a change of layout."""
         window = self.widget.window()
         if not self.groups or not self.widget.isVisible() or not window.layout():
@@ -228,9 +232,9 @@ class _SignatureEditor:
         height = max(
             self._area.minimumHeight(), min(height, self._area.maximumHeight())
         )
-        window.resize(
-            window.width(), max(380, window.height() + height - self._area.height())
-        )
+        target = max(380, window.height() + height - self._area.height())
+        if not grow_only or target > window.height():
+            window.resize(window.width(), target)
 
     def _build(self):
         W, G, C = self._host._qt
@@ -439,7 +443,7 @@ class _SignatureEditor:
         self.find.setEnabled(bool(fixed))
         if not fixed:
             self._status("Keep a fixed byte")
-        elif self._mask == self._initial:
+        elif self._mask == self._initial and not self._verify_range:
             if self._partial:
                 count = self._count
                 self._status(

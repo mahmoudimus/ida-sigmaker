@@ -880,6 +880,41 @@ class OperandFixtureIntegrationTest(OpenedFixtureIntegrationTest):
         return signature
 
 
+class TestSplitFunctionFixture(OpenedFixtureIntegrationTest):
+    """Give the last decoy a tail below its entry, across another function."""
+
+    _fixture_parts = ("x86_64", "minimal_signature.o")
+
+    def test_entire_function_keeps_disjoint_chunks_separate(self):
+        tail = idaapi.get_name_ea(idaapi.BADADDR, "sigmaker_minimal_target")
+        entry = idaapi.get_name_ea(idaapi.BADADDR, "sigmaker_minimal_decoy_b")
+        self.assertNotIn(idaapi.BADADDR, (tail, entry))
+        self.assertLess(tail + 10, entry)
+        self.assertTrue(idaapi.del_func(tail))
+        function = idaapi.get_func(entry)
+        self.assertIsNotNone(function)
+        self.assertTrue(idaapi.append_func_tail(function, tail, tail + 10))
+
+        function = idaapi.get_func(entry)
+        self.assertEqual(
+            sigmaker._function_ranges(function),
+            ((entry, entry + 10), (tail, tail + 10)),
+        )
+        results = sigmaker._function_signatures(
+            function, sigmaker.SigMakerConfig.quick_defaults()
+        )
+        self.assertEqual(
+            [(int(result.address), format(result.signature, "ida")) for result in results],
+            [
+                (entry, "48 8D 05 ? ? ? ? B0 33 C3"),
+                (tail, "48 8D 05 ? ? ? ? B0 31 C3"),
+            ],
+        )
+        for result in results:
+            matches = sigmaker.SignatureSearcher.find_all(format(result.signature, "ida"))
+            self.assertEqual([int(match) for match in matches], [int(result.address)])
+
+
 class TestX86MinimalSignatureFixture(OperandFixtureIntegrationTest):
     """Exercise minimal-function growth against controlled x86-64 functions."""
 

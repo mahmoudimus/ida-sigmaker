@@ -144,14 +144,25 @@ class SigMakerContent:
         self._generate.setMenu(menu)
         for label, handler in (
             ("At cursor", self._plugin._action_create_cursor),
-            ("In function", self._plugin._action_create_function),
-            ("From xrefs", self._plugin._action_create_xrefs),
-            ("Copy selection", self._plugin._action_copy_selection),
+            ("Shortest unique in function", self._plugin._action_create_function),
+            ("From function entry", self._plugin._action_function_entry),
+            ("Entire function", self._plugin._action_entire_function),
+            ("From cross-references", self._plugin._action_create_xrefs),
+            ("From selection", self._plugin._action_copy_selection),
         ):
             menu.addAction(label).triggered.connect(lambda _=False, fn=handler: fn())
         self._generate.clicked.connect(self._generate_primary)
         actions.addWidget(self._generate)
         layout.addLayout(actions)
+        context = W.QHBoxLayout()
+        self._generation_context = self._label("")
+        self._chunk_picker = W.QComboBox()
+        self._chunk_picker.setAccessibleName("Function chunk")
+        self._chunk_picker.currentIndexChanged.connect(self._select_chunk)
+        context.addWidget(self._generation_context, 1)
+        context.addWidget(self._chunk_picker)
+        layout.addLayout(context)
+        self._reset_chunks()
         self._create_layout = layout
         self._rows = W.QWidget()
         rows = W.QVBoxLayout(self._rows)
@@ -225,7 +236,9 @@ class SigMakerContent:
     def _describe_address(self, ea, mode=""):
         from html import escape
 
-        name = _func_name_suffix(ea).strip()[1:-1]
+        # A shared tail may belong to several functions. Keep the original name.
+        owner = int(self._chunks[0].address) if self._chunks else ea
+        name = _func_name_suffix(owner).strip()[1:-1]
         self._source.setToolTip(name)
         short = self._source.fontMetrics().elidedText(
             name, self._qt[2].Qt.TextElideMode.ElideRight, 135
@@ -451,6 +464,7 @@ class SigMakerContent:
         if self._editor is not None:
             self._editor.stop()
             self._editor.widget.hide()
+        self._reset_chunks()
         self._recent_menu.hide()
         self._rows.show()
         self._result_tree.show()
@@ -468,19 +482,67 @@ class SigMakerContent:
         if tree.topLevelItemCount():
             tree.setCurrentItem(tree.topLevelItem(0))
 
+    def _reset_chunks(self, context=""):
+        self._chunks = ()
+        self._chunk_index = None
+        self._chunk_edits = {}
+        self._chunk_picker.clear()
+        self._chunk_picker.hide()
+        self._generation_context.setText(context)
+        self._generation_context.setVisible(bool(context))
+
+    def show_function_chunks(self, results, settings):
+        if not results or self._search_only:
+            return
+        split = len(results) > 1
+        self._reset_chunks(
+            "Split function · Copy, Find and Project use only the selected chunk."
+            if split else "Entire function"
+        )
+        self._chunk_settings = settings
+        if split:
+            for i, result in enumerate(results, 1):
+                kind = "Entry" if i == 1 else "Chunk"
+                self._chunk_picker.addItem(
+                    f"{kind} {i}/{len(results)} · {int(result.address):#x} · "
+                    f"{len(result.signature)} bytes"
+                )
+            self._chunk_picker.show()
+        self._chunks = results
+        self._select_chunk(0)
+
+    def _select_chunk(self, index):
+        if not self._chunks or index < 0:
+            return
+        if self._chunk_index is not None:
+            self._chunk_edits[self._chunk_index] = self._editor.edits()
+            self._chunk_settings = dataclasses.replace(
+                self._chunk_settings, show_operands=self._editor.detail.isChecked()
+            )
+        self._chunk_index = index
+        self._unchecked_range = True
+        self._show_editor(self._chunks[index], self._chunk_settings)
+
     def show_signature_result(
         self, result: "GeneratedSignature", settings: "SigMakerSettings",
-        *, unchecked_range: bool = False,
+        *, unchecked_range: bool = False, context: str = "",
     ) -> None:
         if not result.signature or self._search_only:
             return
+        self._reset_chunks(context)
         self._unchecked_range = unchecked_range
+        self._show_editor(result, settings)
+
+    def _show_editor(self, result, settings):
         first = self._editor is None
         if first:
             self._editor = _SignatureEditor(self)
-            self._create_layout.insertWidget(1, self._editor.widget, 1)
+            self._create_layout.insertWidget(2, self._editor.widget, 1)
         self._rows.hide()
-        self._editor.load(result, settings)
+        self._editor.load(
+            result, settings, edits=self._chunk_edits.get(self._chunk_index),
+            verify_range=bool(self._chunks),
+        )
         if result.address is not None:
             groups = self._editor.groups
             self._describe_address(int(result.address), groups[0].mode if groups else "")
@@ -489,8 +551,8 @@ class SigMakerContent:
         self._editor.widget.show()
         self._refresh_recent()
         self._recent_menu.setVisible(bool(self._recent_menu.menu().actions()))
-        if first:
-            self._editor.fit()
+        if first or self._generation_context.text():
+            self._editor.fit(grow_only=True)
 
     def _refresh_recent(self) -> None:
         if self._recent_tree is None:
@@ -593,9 +655,14 @@ class SigMakerDialog(_FloatingDialog):
 
     def show_signature_result(
         self, result: "GeneratedSignature", settings: "SigMakerSettings",
-        *, unchecked_range: bool = False,
+        *, unchecked_range: bool = False, context: str = "",
     ) -> None:
-        self._content.show_signature_result(result, settings, unchecked_range=unchecked_range)
+        self._content.show_signature_result(
+            result, settings, unchecked_range=unchecked_range, context=context
+        )
+
+    def show_function_chunks(self, results, settings):
+        self._content.show_function_chunks(results, settings)
 
 
 class SigMakerSearchDialog(_FloatingDialog):

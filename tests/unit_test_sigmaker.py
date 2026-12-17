@@ -5595,6 +5595,19 @@ class TestSpeedupsCompatibility(CoveredUnitTest):
         changes.setdefault("scan_bytes", lambda data, sig: bytes(data).find(sig))
         return _test_speedups_module(**changes)
 
+    def test_engine_retains_already_configured_speedups(self):
+        native = self._module()
+        self.assertTrue(sigmaker._Speedups.configure(native))
+        with (
+            patch.object(sigmaker, "_ENGINE_ONLY", True),
+            patch.object(sigmaker, "_load_speedups_sibling") as sibling,
+            patch.object(sigmaker, "_load_installed_speedups") as installed,
+        ):
+            sigmaker._initialize_speedups()
+        sibling.assert_not_called()
+        installed.assert_not_called()
+        self.assertIs(sigmaker._Speedups.current().module, native)
+
     def test_engine_discovers_wheel_after_missing_sibling(self):
         native = self._module()
         loader = MagicMock()

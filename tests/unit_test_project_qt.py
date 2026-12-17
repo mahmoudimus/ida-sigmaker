@@ -109,6 +109,31 @@ class ProjectTests(unittest.TestCase):
         self.assertIs(self.page.project, project or self.project, self.page.note.text())
         return [row.matches for row in self.page.rows]
 
+    def test_project_help_explains_the_workflow_without_changing_state(self):
+        W = self.ui._qt[0]
+        page = self.page
+        for project in (None, self.project):
+            if project:
+                self.resolve(project)
+            button = page.project_help
+            self.assertTrue(button.isVisible())
+            self.assertEqual(button.accessibleName(), "Project help")
+            self.assertIn("builds", button.toolTip())
+            button.click()
+            box = W.QApplication.activeModalWidget()
+            self.assertEqual(box.windowTitle(), "Project help")
+            guide = box.findChild(W.QLabel)
+            self.assertGreaterEqual(guide.minimumHeight(), guide.heightForWidth(guide.minimumWidth()))
+            text = guide.text()
+            for phrase in ("named signatures", "Add to project", "Save to IDB",
+                           "Export JSON", "Import into session", "Review renames",
+                           "matched address", "Apply"):
+                self.assertIn(phrase, text)
+            box.reject()
+            self.assertIs(page.project, project)
+            self.save.assert_not_called()
+            self.sm.idaapi.set_name.assert_not_called()
+
     def test_project_guidance_follows_the_workflow(self):
         page = self.page
         self.assertIn("Add to project", page.empty.text())

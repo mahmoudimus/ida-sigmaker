@@ -267,7 +267,17 @@ class _ProjectPage:
         font = self.title.font()
         font.setBold(True)
         self.title.setFont(font)
-        layout.addWidget(self.title)
+        header = bar()
+        header.addWidget(self.title, 1)
+        self.project_help = W.QToolButton()
+        self.project_help.setText("(?)")
+        self.project_help.setAccessibleName("Project help")
+        self.project_help.setToolTip(
+            "A project saves named signatures so you can carry names across builds. "
+            "Click for a walkthrough."
+        )
+        self.project_help.clicked.connect(self.show_project_help)
+        header.addWidget(self.project_help)
         self.empty = host._label(
             "Choose Add to project… in Create, or import signatures from a previous build."
         )
@@ -701,6 +711,33 @@ class _ProjectPage:
         if index >= 0 and self.rows[index].reason == "Invalid name":
             return self.rows[index].entry.name
         return None
+
+    def show_project_help(self):
+        W, _, C = self.host._qt
+        dialog = W.QDialog(self.widget)
+        dialog.setWindowTitle("Project help")
+        dialog.setAttribute(C.Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = W.QVBoxLayout(dialog)
+        guide = W.QLabel(
+            "<h3>Carry names across builds</h3>"
+            "<p>A project is a collection of named signatures. Use it to find the same "
+            "code in a new build, even when addresses change.</p>"
+            "<p><b>1. Collect signatures</b><br>In Create, choose <b>Add to project…</b> "
+            "and enter a name like Player::Tick. Use <b>Named table…</b> to paste several at once.</p>"
+            "<p><b>2. Save before closing</b><br>Choose <b>Save to IDB</b> to keep the project "
+            "in this database or <b>Export JSON…</b> for a portable copy.</p>"
+            "<p><b>3. Open the new build</b><br>Import the previous IDB or JSON file. Check "
+            "the matches, then choose <b>Import into session</b>. This leaves names unchanged.</p>"
+            "<p><b>4. Check the addresses</b><br>Choose <b>Review renames…</b> and select "
+            "the changes you want. <b>Apply</b> names the matched address, which may be "
+            "inside a function.</p>"
+        )
+        guide.setWordWrap(True)
+        guide.setMinimumWidth(64 * guide.fontMetrics().averageCharWidth())
+        guide.setMinimumHeight(guide.heightForWidth(guide.minimumWidth()))
+        layout.addWidget(guide)
+        layout.addWidget(self.host._button("Close", dialog.reject), 0, C.Qt.AlignmentFlag.AlignRight)
+        dialog.open()
 
     def show_name_help(self):
         name = self.rejected_name()

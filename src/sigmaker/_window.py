@@ -168,7 +168,7 @@ class SigMakerContent:
         for column, title in enumerate(("Tester", "Contribution")):
             credits.addWidget(W.QLabel(f"<small><b>{title}</b></small>"), 1, column)
         credits.addWidget(link("@AceSLS", "https://github.com/AceSLS"), 2, 0)
-        credits.addWidget(W.QLabel("Tested the Project workflow across builds"), 2, 1)
+        credits.addWidget(W.QLabel("Thanks for all the testing!"), 2, 1)
         layout.addLayout(credits)
 
         buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok)

@@ -93,7 +93,7 @@ class QtTests(unittest.TestCase):
         self.assertIn("@AceSLS", links)
         self.assertIn("Tester", text)
         self.assertIn("Contribution", text)
-        self.assertIn("Project", text)
+        self.assertIn("Thanks for all the testing!", [label.text() for label in labels])
         box.findChild(W.QPushButton).click()
         self.assertFalse(box.isVisible())
         settings.click()

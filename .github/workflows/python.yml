@@ -36,15 +36,18 @@ jobs:
             - name: Validate HCLI plugin archive
               run: |
                   curl -LsSf --retry 3 \
-                    https://github.com/HexRaysSA/ida-hcli/releases/download/v0.18.5/hcli-linux-x86_64-0.18.5 \
+                    https://github.com/HexRaysSA/ida-hcli/releases/download/v0.26.3/hcli-linux-x86_64-0.26.3 \
                     -o /tmp/hcli
-                  echo "b35eb351ce9e706709212604f937118643eee861bf4411bc4cac94217245b277  /tmp/hcli" \
+                  echo "a2065fed59c734dfdcd42a6a9c0e1299d9da6ff447da4d6c081f65e0d2dec48e  /tmp/hcli" \
                     | sha256sum --check
                   chmod 0755 /tmp/hcli
                   curl -LsSf --retry 3 \
                     https://raw.githubusercontent.com/HexRaysSA/plugin-repository/3cee9691f72459c5ac75b028c827016e93e58923/plugin-repository.json \
                     -o /tmp/plugin-repository-v1.json
-                  /tmp/hcli plugin --repo /tmp/plugin-repository-v1.json lint .
+                  # HCLI can exit zero on a manifest validation error.
+                  set -o pipefail
+                  /tmp/hcli plugin --repo /tmp/plugin-repository-v1.json lint . 2>&1 | tee /tmp/hcli-lint.log
+                  grep -Fx 'no recommendations' /tmp/hcli-lint.log
 
     offscreen-ui:
         runs-on: ubuntu-24.04

@@ -19,7 +19,7 @@ except ImportError:  # Python 3.10
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HCLI_SCHEMA = "https://hcli.docs.hex-rays.com/schemas/ida-plugin.json"
-HCLI_VERSION = "0.18.5"
+HCLI_VERSION = "0.26.3"
 REPOSITORY_URL = "https://github.com/mahmoudimus/ida-sigmaker"
 SUPPORTED_IDA_VERSIONS = [
     "9.0",
@@ -177,7 +177,7 @@ class TestHCLIPackaging(unittest.TestCase):
             workflow,
         )
         self.assertIn(
-            "b35eb351ce9e706709212604f937118643eee861bf4411bc4cac94217245b277",
+            "a2065fed59c734dfdcd42a6a9c0e1299d9da6ff447da4d6c081f65e0d2dec48e",
             workflow,
         )
         self.assertIn(
@@ -187,6 +187,8 @@ class TestHCLIPackaging(unittest.TestCase):
         self.assertIn(
             "plugin --repo /tmp/plugin-repository-v1.json lint .", workflow
         )
+        self.assertIn("2>&1 | tee /tmp/hcli-lint.log", workflow)
+        self.assertIn("grep -Fx 'no recommendations' /tmp/hcli-lint.log", workflow)
 
     def test_version_sync_updates_the_hcli_dependency(self):
         script = ROOT / "tools" / "sync_plugin_version.py"

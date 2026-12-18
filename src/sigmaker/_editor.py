@@ -197,7 +197,11 @@ class _SignatureEditor:
         rows = 2 if len(result.signature) <= 32 else 3
         if self._preview:
             rows = self._PREVIEW_SIZE // 16
-        height = self.output.fontMetrics().lineSpacing() * rows + 14
+        metrics = self.output.fontMetrics()
+        # QPlainTextEdit lays out each preview block separately. Qt 5 can
+        # round each line up even when the font's line spacing rounds down.
+        line = max(metrics.lineSpacing(), metrics.height() + 1) if self._preview else metrics.lineSpacing()
+        height = line * rows + 14
         self.output.setMaximumHeight(self._max_height if self._preview else height)
         self.output.setMinimumHeight(height)
         if self._preview:

@@ -304,7 +304,11 @@ class _ProjectPage:
         self.title = host._label("")
         font = self.title.font()
         font.setBold(True)
-        self.title.setFont(font)
+        title_font = self.title.font()
+        title_font.setBold(True)
+        if title_font.pointSizeF() > 0:
+            title_font.setPointSizeF(title_font.pointSizeF() * 1.22)
+        self.title.setFont(title_font)
         header = bar()
         header.addWidget(self.title, 1)
         self.project_help = _project_help_button(*host._qt)
@@ -316,42 +320,80 @@ class _ProjectPage:
         self.project_help.clicked.connect(self.show_project_help)
         header.addWidget(self.project_help)
         self.empty = host._label(
-            "Choose Add to project… in Create, or import signatures from a previous build."
+            "Starting from scratch? Use Create → Add to project… after generating a signature."
         )
-        layout.addWidget(self.empty)
+        self.intro = host._label("Save named signatures in one build and find the same code in another.")
+        layout.addWidget(self.intro)
         line = bar()
         self.from_db = action(line, "Import from another IDB…", self.choose_idb)
         self.from_json = action(line, "Import JSON…", self.choose_json)
         self.table = action(line, "Named table…", self.edit_table)
         self.toolbar = line
-        self.choices = W.QWidget()
+
+        def panel():
+            frame = W.QFrame()
+            frame.setObjectName("sigmakerProjectPanel")
+            frame.setStyleSheet(
+                "QFrame#sigmakerProjectPanel { background: palette(base);"
+                " border: 1px solid palette(mid); border-radius: 8px; }"
+            )
+            return frame
+
+        self.choices = panel()
         self.grid = W.QGridLayout(self.choices)
-        self.grid.setContentsMargins(0, 4, 0, 4)
-        self.grid.setVerticalSpacing(16)
+        self.grid.setContentsMargins(16, 13, 16, 13)
+        self.grid.setVerticalSpacing(9)
+        self.grid.setHorizontalSpacing(12)
         self.grid.setColumnStretch(0, 1)
         for i, (heading, detail) in enumerate(
             (
                 (
-                    "Previous IDA database",
-                    "Read a saved project from a temporary copy of a trusted IDB.",
+                    "Previous database",
+                    "Read a saved project from a trusted IDB.",
                 ),
                 ("Portable project", "Review signatures from a SigMaker JSON export."),
                 (
-                    "New session",
-                    "Paste a table of names and patterns to start a project.",
+                    "Named table",
+                    "Paste names and patterns, one per line.",
                 ),
             )
         ):
+            if i:
+                divider = W.QFrame()
+                divider.setFixedHeight(1)
+                divider.setStyleSheet("background: palette(midlight);")
+                self.grid.addWidget(divider, 2 * i - 1, 0, 1, 2)
             group = W.QVBoxLayout()
+            group.setSpacing(2)
             label = host._label(heading)
             label.setFont(font)
             group.addWidget(label)
             group.addWidget(host._label(detail))
-            self.grid.addLayout(group, i, 0)
+            self.grid.addLayout(group, 2 * i, 0)
         layout.addWidget(self.choices)
+        layout.addWidget(self.empty)
         self.unavailable = host._label("IDALib unavailable. Use a JSON export instead.")
         layout.addWidget(self.unavailable)
         line = bar()
+        self.mode_label = W.QLabel("Rename")
+        self.mode_label.setFont(font)
+        line.addWidget(self.mode_label)
+        self.modes = W.QButtonGroup(widget)
+        segment = W.QHBoxLayout()
+        segment.setSpacing(0)
+        line.addLayout(segment)
+        self.matched_button = action(segment, "Matched address", lambda: self.switch_mode(False))
+        self.function_button = action(segment, "Containing function", lambda: self.switch_mode(True))
+        for button, side in ((self.matched_button, "left"), (self.function_button, "right")):
+            button.setCheckable(True)
+            self.modes.addButton(button)
+            button.setStyleSheet(
+                "QPushButton { padding: 5px 10px; border: 1px solid palette(mid);"
+                f" border-top-{side}-radius: 5px; border-bottom-{side}-radius: 5px; }}"
+                "QPushButton:hover, QPushButton:focus { border-color: palette(highlight); }"
+                "QPushButton:checked { background: palette(highlight); color: palette(highlighted-text); }"
+            )
+        self.matched_button.setChecked(True)
         self.filter = W.QComboBox()
         self.filter.currentIndexChanged.connect(self.filter_rows)
         line.addWidget(self.filter)
@@ -363,12 +405,22 @@ class _ProjectPage:
         self.tree.setRootIsDecorated(False)
         self.tree.setAlternatingRowColors(True)
         self.tree.setUniformRowHeights(True)
-        self.tree.setHeaderLabels(
-            ["Signature", "Address", "Current name", "Match", "Decision"]
-        )
+        self.tree.setStyleSheet("QTreeWidget::item { padding: 4px; }")
+        self.tree.setColumnCount(5)
         self.tree.currentItemChanged.connect(self.detail)
         self.tree.itemChanged.connect(self.count)
         layout.addWidget(self.tree, 1)
+        self.card = panel()
+        detail = W.QVBoxLayout(self.card)
+        detail.setContentsMargins(12, 7, 12, 7)
+        detail.setSpacing(3)
+        self.summary = host._label("")
+        self.summary.setFont(font)
+        self.summary.setWordWrap(False)
+        detail.addWidget(self.summary)
+        self.explanation = host._label("")
+        detail.addWidget(self.explanation)
+        layout.addWidget(self.card)
         self.pattern = W.QLineEdit()
         self.pattern.setReadOnly(True)
         self.pattern.setFont(host._mono)
@@ -455,7 +507,7 @@ class _ProjectPage:
         self.cancel.setText("Cancel resolution" if active else "Cancel")
 
     def begin(
-        self, project, complete, *, table=False, review=False, cached=None, outcome=""
+        self, project, complete, *, table=False, review=False, cached=None, outcome="", function=False
     ):
         if self.closed or self.job is not None or self.stop is not None:
             return
@@ -473,6 +525,8 @@ class _ProjectPage:
                 self.from_json,
                 self.table,
                 self.filter,
+                self.matched_button,
+                self.function_button,
                 self.resolve,
                 self.tree,
                 self.name_help,
@@ -493,17 +547,18 @@ class _ProjectPage:
             native = None
         self.token = threading.Event()
         self.outcome = outcome
-        self.job = self.steps(project, table, review, cached, native)
+        self.job = self.steps(project, table, review, cached, native, function)
         self.complete = complete
         self.resolving(True)
         self.note.setText(outcome + "Resolving signatures…")
         self.timer.start(1)
 
-    def steps(self, project, table, review, cached, native):
+    def steps(self, project, table, review, cached, native, function):
         rows = cached
         if rows is None:
             rows = yield from _project_resolution_steps(
-                project, background=True, native=native, snapshot=self.read.snapshot
+                project, background=True, native=native, snapshot=self.read.snapshot,
+                function=function,
             )
         if not table:
             return (rows,)
@@ -623,13 +678,13 @@ class _ProjectPage:
             )
         if self.reviewing:
             return (
-                f"Rename preview · {build}",
+                f"Review renames · {build}",
                 "Review the checked names, then choose Apply to rename them in this IDB.",
             )
         if not current:
             return (
+                "Carry names across builds",
                 f"No project saved in this IDB · {build} · {arch}",
-                "Import previews the matches. No names change until you review and apply them.",
             )
         message = "Saved in this IDB." if self.saved else "Session only. Closing this IDB clears the working copy."
         return f"{self.short(current.name)} · {build} · {arch}", message
@@ -652,13 +707,14 @@ class _ProjectPage:
         self.title.setToolTip(_project_tooltip(f"{current.source} → {source}" if current else source))
         self.title.setText(title)
         self.note.setText(message)
+        self.intro.setVisible(empty)
         self.empty.setVisible(empty)
         self.choices.setVisible(empty)
         self.gap.setVisible(not populated)
         for i, button in enumerate((self.from_db, self.from_json, self.table)):
             if empty:
                 if self.grid.indexOf(button) < 0:
-                    self.grid.addWidget(button, i, 1)
+                    self.grid.addWidget(button, 2 * i, 1)
             elif self.toolbar.indexOf(button) < 0:
                 self.toolbar.addWidget(button)
             button.setVisible(home)
@@ -667,6 +723,7 @@ class _ProjectPage:
         self.unavailable.setVisible(home and not available)
         for button in (self.save, self.export, self.review):
             button.setVisible(home and populated)
+        self.review.setEnabled(bool(current and current.entries))
         self.resolve.setVisible(populated and not self.reviewing)
         self.filter.setVisible(populated and not self.reviewing)
         self.tree.setVisible(populated)
@@ -676,15 +733,23 @@ class _ProjectPage:
         self.cancel.setVisible(not home)
         self.cancel.setText("Cancel import" if busy else "Cancel")
         self.accept.setVisible(self.incoming is not None)
-        for button in (self.script, self.apply, self.override):
-            button.setVisible(self.reviewing)
+        for control in (
+            self.script, self.apply, self.override, self.mode_label,
+            self.matched_button, self.function_button, self.card,
+        ):
+            control.setVisible(self.reviewing)
+        if not self.reviewing:
+            self.matched_button.setChecked(True)
         # Reflow the footer after swapping actions, before the first frame.
         self.widget.layout().activate()
 
     def render_rows(self, items):
         self.displayed = self.rows
         self.tree.clear()
-        self.tree.setHeaderLabel("Proposed name" if self.reviewing else "Signature")
+        self.tree.setHeaderLabels(
+            ["Proposed name", "Match", "Rename at", "Current name", "Decision"]
+            if self.reviewing else ["Signature", "Address", "Current name", "Match", "Decision"]
+        )
         self.override.blockSignals(True)
         self.override.setChecked(False)
         self.override.blockSignals(False)
@@ -713,13 +778,20 @@ class _ProjectPage:
         W, _, C = self.host._qt
         address = hex(row.matches[0]) if len(row.matches) == 1 else "—"
         status = "Ambiguous (2+)" if len(row.matches) > 1 else row.status
-        fields = [row.entry.name, address, row.current_name, status, row.reason]
+        if review:
+            match = f"0x{row.matches[0]:X}" if len(row.matches) == 1 else status
+            destination = f"0x{row.rename_ea:X}" if row.rename_ea is not None else "—"
+            fields = [row.entry.name, match, destination, row.current_name or "—", row.reason]
+        else:
+            fields = [row.entry.name, address, row.current_name, status, row.reason]
         item = W.QTreeWidgetItem(fields)
         for col, text in enumerate(fields):
             item.setToolTip(col, _project_tooltip(text))
         if review:
             if row.eligible(False):
-                item.setCheckState(0, C.Qt.CheckState.Checked)
+                # Changing destination invalidates every prior approval.
+                state = C.Qt.CheckState.Unchecked if self.reviewing else C.Qt.CheckState.Checked
+                item.setCheckState(0, state)
             else:
                 item.setFlags(item.flags() & ~C.Qt.ItemFlag.ItemIsUserCheckable)
         return item
@@ -739,7 +811,36 @@ class _ProjectPage:
         index = self.tree.indexOfTopLevelItem(item)
         self.pattern.setText(self.rows[index].entry.pattern if index >= 0 else "")
         self.pattern.setCursorPosition(0)
+        if self.reviewing and index >= 0:
+            summary = f"{item.text(0)}  ·  {item.text(1)} → {item.text(2)}"
+            self.summary.setText(summary)
+            self.summary.setToolTip(_project_tooltip(summary))
+            self.explanation.setText(self.describe(self.rows[index]))
+        else:
+            self.summary.clear()
+            self.explanation.clear()
         self.name_help.setVisible(self.rejected_name() is not None)
+
+    @staticmethod
+    def describe(row):
+        if not row.eligible(True):
+            hint = {
+                "No containing function": "Switch to Matched address to name this location directly.",
+                "Shared function tail": "Multiple functions share this code. Choose a different signature.",
+                "Address conflict": "Multiple signatures point to the same destination.",
+            }.get(row.reason, "")
+            return f"No rename · {row.reason}. {hint}".rstrip()
+        if row.function:
+            delta = row.matches[0] - row.rename_ea
+            effect = (
+                f"Match {delta:+#x} from entry. Only the function will be renamed."
+                if delta else "The match is at the function entry."
+            )
+        else:
+            effect = "Names the match directly. Only a match at the entry renames a function."
+        if not row.eligible(False):
+            effect += " Replacing this user name requires approval."
+        return effect
 
     def rejected_name(self):
         if self.tree.isHidden() or self.displayed is not self.rows:
@@ -766,8 +867,9 @@ class _ProjectPage:
             "<p><b>3. Open the new build</b><br>Import the previous IDB or JSON file. Check "
             "the matches, then choose <b>Import into session</b>. This leaves names unchanged.</p>"
             "<p><b>4. Check the addresses</b><br>Choose <b>Review renames…</b> and select "
-            "the changes you want. <b>Apply</b> names the matched address, which may be "
-            "inside a function.</p>"
+            "the changes you want. <b>Apply</b> names the matched address by default. "
+            "Choose <b>Containing function</b> to rename its entry instead. Changing "
+            "the destination clears all checked names.</p>"
         )
         guide.setWordWrap(True)
         guide.setMinimumWidth(64 * guide.fontMetrics().averageCharWidth())
@@ -1010,13 +1112,21 @@ class _ProjectPage:
             _save_json_project(path, self.snapshot())
             self.note.setText(f"Exported to {path}. IDB storage unchanged.")
 
-    def start_review(self):
+    def switch_mode(self, function):
+        # Keep the displayed mode and table together until the new scan succeeds.
+        current = bool(self.rows and self.rows[0].function)
+        (self.function_button if current else self.matched_button).setChecked(True)
+        if current != function:
+            self.start_review(function)
+
+    def start_review(self, function=False):
         def publish(rows, items):
             self.rows = rows
             self.reviewing = True
+            (self.function_button if function else self.matched_button).setChecked(True)
             self.render(items)
 
-        self.begin(self.project, publish, table=True, review=True)
+        self.begin(self.project, publish, table=True, review=True, function=function)
 
     def permissions(self):
         C = self.host._qt[2]
@@ -1064,11 +1174,11 @@ class _ProjectPage:
             self.render()
             self.refresh(result)
 
-        self.begin(self.project, apply)
+        self.begin(self.project, apply, function=self.rows[0].function)
 
     def export_script(self):
         args = self.project, self.rows, self.selected(), self.override.isChecked()
-        self.begin(self.project, lambda rows: self.show_script(args, rows))
+        self.begin(self.project, lambda rows: self.show_script(args, rows), function=self.rows[0].function)
 
     def show_script(self, args, rows):
         W = self.host._qt[0]
@@ -1113,4 +1223,4 @@ class _ProjectPage:
                         raise OSError(output.errorString())
                     self.note.setText(f"Exported to {path}.")
 
-                self.begin(self.project, write)
+                self.begin(self.project, write, function=args[1][0].function)

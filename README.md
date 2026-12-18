@@ -316,15 +316,21 @@ best exact run is very common can be substantially slower without SIMD.
    Review the matches across the entire open database. **Import into session**
    replaces the working project and leaves IDB storage and names unchanged.
    Use **Resolve all** to refresh matches after editing the database.
-4. Choose **Review renames…** and check the proposed addresses. A unique match
-   can still be the wrong function. Duplicate names, conflicting addresses and
-   names already in use block renaming. Replacing user names requires enabling
-   the override and selecting each replacement individually.
+4. Choose **Review renames…** and compare **Match** with **Rename at**.
+   **Matched address** (the default) names the first byte of the match.
+   Choose **Containing function** to name the function entry instead. For
+   example, a match at `0x1040` in a function starting at `0x1000` proposes
+   renaming `0x1000`. A match outside a function or in a shared tail with
+   multiple owners cannot identify a single function. Both modes require a
+   unique match. Changing modes clears your selections and the override.
+   Check each destination before selecting it. Duplicate names, conflicting
+   destinations and names already in use block renaming. Replacing user names
+   requires enabling the override and selecting each replacement individually.
 5. **Apply** rechecks the plan before writing names. If IDA rejects a rename,
    SigMaker stops and reports the count. Earlier changes remain in place.
    **Preview IDAPython…** lets you export the selected changes as a standalone
-   script for the reviewed input. The script checks the input digest, matches
-   and names before writing. Exporting it runs no renames.
+   script for the reviewed input. The script checks the input digest, matches,
+   rename destinations and names before writing. Exporting it runs no renames.
 
 Project reads small sections of the database on IDA's main thread and scans
 the copied bytes in a Qt worker. No separate Taskr installation is required.

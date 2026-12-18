@@ -109,6 +109,121 @@ class ProjectTests(unittest.TestCase):
         self.assertIs(self.page.project, project or self.project, self.page.note.text())
         return [row.matches for row in self.page.rows]
 
+    def test_import_group_edges_and_spacing(self):
+        page = self.page
+        self.dialog.resize(660, 400)
+        self.dialog.grab()
+        buttons = [page.from_db, page.from_json, page.table]
+        self.assertIsInstance(page.choices, self.ui._qt[0].QFrame)
+        self.assertEqual(len({b.geometry().right() for b in buttons}), 1)
+        self.assertEqual(len({b.width() for b in buttons}), 1)
+        for button in buttons:
+            self.assertTrue(button.isVisible())
+            self.assertIs(button.parentWidget(), page.choices)
+            self.assertGreaterEqual(page.choices.width() - button.geometry().right(), 10)
+        self.assertGreaterEqual(buttons[0].y(), 10)
+        self.assertGreaterEqual(page.choices.height() - buttons[-1].geometry().bottom(), 10)
+        self.resolve()
+        self.assertTrue(all(b.isVisible() for b in buttons))
+
+    def test_empty_project_has_no_rename_review(self):
+        self.resolve(self.sm._SignatureProject("Empty", "old", "x64", ()))
+        self.assertFalse(self.page.review.isEnabled())
+        self.resolve()
+        self.assertTrue(self.page.review.isEnabled())
+
+    def function_review(self):
+        page = self.page
+        self.resolve()
+        page.review.click()
+        self.finish()
+        self.assertTrue(page.matched_button.isChecked())
+        page.override.click()
+        func = SimpleNamespace(start_ea=0xF0, end_ea=0x102, flags=0)
+
+        def lookup(ea):
+            return func if func.start_ea <= ea < func.end_ea else None
+
+        for name, value in {
+            "get_func": lookup,
+            "get_fchunk": lookup,
+            "is_func_tail": lambda chunk: False,
+            "get_name": lambda ea: f"sub_{ea:X}",
+        }.items():
+            context = patch.object(self.sm.idaapi, name, value)
+            context.start()
+            self.addCleanup(context.stop)
+        page.function_button.click()
+        self.finish()
+        self.assertTrue(page.function_button.isChecked(), page.note.text())
+        self.assertEqual(page.selected(), [])
+        self.assertFalse(page.override.isChecked())
+        self.assertFalse(page.apply.isEnabled())
+
+    def test_function_review_details_cancel_and_restore(self):
+        page = self.page
+        self.function_review()
+        self.assertEqual([page.tree.headerItem().text(i) for i in range(5)],
+                         ["Proposed name", "Match", "Rename at", "Current name", "Decision"])
+        first, second = (page.tree.topLevelItem(i) for i in range(2))
+        self.assertEqual([first.text(i) for i in range(1, 4)], ["0x100", "0xF0", "sub_F0"])
+        self.assertIn("+0x10", page.explanation.text())
+        page.tree.setCurrentItem(second)
+        self.assertEqual(second.text(2), "—")
+        self.assertIn("No containing function", page.explanation.text())
+        page.matched_button.click()
+        page.cancel.click()
+        self.assertTrue(page.function_button.isChecked())
+        self.assertIs(first, page.tree.topLevelItem(0))
+        page.matched_button.click()
+        self.finish()
+        self.assertEqual(page.selected(), [])
+        self.assertEqual(page.tree.topLevelItem(0).text(2), "0x100")
+        page.function_button.click()
+        self.finish()
+        page.cancel.click()
+        self.assertFalse(page.function_button.isVisible())
+        self.assertFalse(any(row.function for row in page.rows))
+        page.review.click()
+        self.finish()
+        self.assertTrue(page.matched_button.isChecked())
+        self.assertEqual(page.selected(), [0])
+
+    def test_review_row_padding_and_detail_card(self):
+        page = self.page
+        self.dialog.resize(720, 440)
+        self.function_review()
+        self.dialog.grab()
+        first = page.tree.topLevelItem(0)
+        height = page.tree.visualItemRect(first).height()
+        self.assertGreaterEqual(height, page.tree.fontMetrics().height() + 8)
+        self.assertEqual(page.summary.text(), "first  ·  0x100 → 0xF0")
+        self.assertEqual(page.card.geometry().left(), page.pattern.geometry().left())
+        self.assertEqual(page.card.geometry().right(), page.pattern.geometry().right())
+        self.assertGreaterEqual(page.tree.viewport().height(), height * 2)
+        self.assertTrue(page.apply.isVisible())
+        qt.QTest.mouseClick(page.tree.viewport(), qt.Qt.MouseButton.LeftButton,
+                            pos=page.tree.visualItemRect(first).topLeft()
+                            + self.ui._qt[2].QPoint(11, height // 2))
+        self.assertEqual(page.selected(), [0])
+        page.tree.setCurrentItem(page.tree.topLevelItem(1))
+        self.assertIn("second", page.summary.text())
+        self.assertNotIn("0xF0", page.summary.text())
+
+    def test_function_review_preflights_keep_destination(self):
+        page = self.page
+        self.function_review()
+        page.tree.topLevelItem(0).setCheckState(0, qt.Qt.CheckState.Checked)
+        with patch.object(page, "show_script") as script:
+            page.script.click()
+            self.finish()
+            self.assertEqual(script.call_args.args[1][0].rename_ea, 0xF0)
+        with patch.object(self.project_ui, "_apply_project_renames", return_value="Done") as apply:
+            page.apply.click()
+            self.finish()
+            self.assertEqual(apply.call_args.kwargs["verified_rows"][0].rename_ea, 0xF0)
+        self.assertEqual(page.rows[0].rename_ea, 0x100)
+
     def test_project_help_explains_the_workflow_without_changing_state(self):
         W = self.ui._qt[0]
         page = self.page

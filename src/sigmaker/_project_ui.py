@@ -224,6 +224,44 @@ class _ProjectCache:
             self.snapshot = snapshot
 
 
+def _project_help_button(W, G, C):
+    # Embed the 16px question_block GIF so the standalone plugin works offline.
+    gif = C.QByteArray.fromBase64(
+        b"R0lGODlhEAAQAPIFAIhYGNigOOjw+PjYIAAAAP///wAAAAAAACH/C05FVFNDQVBF"
+        b"Mi4wAwEAAAAh+QQFEAAFACwAAAAAEAAQAAADT1hF3M5qiRmqrYBIMR4bGMMRUzkR"
+        b"YEaSpkkEasAKTfmq42PDTDD8s1Oq9+vYUMNXsfMp8pRAmzNWnCGTlWoT9ARcvpjM"
+        b"AkAum8kahcejSAAAIfkEBBAAAAAsAgACAAwACwAAAyAos0zurIk54yCUtkvfvg+0"
+        b"EBFWjaVmNeJqKis3BTFIJAAh+QQEEAAAACwBAAIADQALAAADJShC096EqPXgnMxJ"
+        b"FfDbF6VFRLdkEBREA9qqVTysskbXLRDgTQIAIfkEBBAAAAAsAQACAA0ACwAAAyYo"
+        b"Qjz+IahJHpzUjsjyqNtCeGCEgZ9jilYZNBokLbE6o1oE4FaUAAA7"
+    )
+
+    class HelpButton(W.QToolButton):
+        def __init__(self):
+            super().__init__()
+            self.data = C.QBuffer(self)
+            self.data.setData(gif)
+            self.data.open(C.QIODevice.OpenModeFlag.ReadOnly)
+            self.movie = G.QMovie(self.data, b"gif", self)
+            self.movie.frameChanged.connect(self.update_icon)
+
+        def update_icon(self, frame):
+            self.setIcon(G.QIcon(self.movie.currentPixmap()))
+
+        def showEvent(self, event):
+            super().showEvent(event)
+            if self.movie.isValid():
+                self.movie.start()
+            else:
+                self.setText("Guide")
+
+        def hideEvent(self, event):
+            self.movie.stop()
+            super().hideEvent(event)
+
+    return HelpButton()
+
+
 class _ProjectPage:
     """Session, import preview and explicit rename review in the Project tab."""
 
@@ -269,8 +307,7 @@ class _ProjectPage:
         self.title.setFont(font)
         header = bar()
         header.addWidget(self.title, 1)
-        self.project_help = W.QToolButton()
-        self.project_help.setText("(?)")
+        self.project_help = _project_help_button(*host._qt)
         self.project_help.setAccessibleName("Project help")
         self.project_help.setToolTip(
             "A project saves named signatures so you can carry names across builds. "

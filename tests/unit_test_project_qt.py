@@ -117,6 +117,7 @@ class ProjectTests(unittest.TestCase):
                 self.resolve(project)
             button = page.project_help
             self.assertTrue(button.isVisible())
+            self.assertFalse(button.icon().isNull())
             self.assertEqual(button.accessibleName(), "Project help")
             self.assertIn("builds", button.toolTip())
             button.click()
@@ -133,6 +134,20 @@ class ProjectTests(unittest.TestCase):
             self.assertIs(page.project, project)
             self.save.assert_not_called()
             self.sm.idaapi.set_name.assert_not_called()
+
+    def test_project_help_animates_only_while_visible(self):
+        _, G, _ = self.ui._qt
+        button = self.page.project_help
+        movie = button.findChild(G.QMovie)
+        self.assertIsNotNone(movie)
+        self.assertEqual(movie.frameCount(), 4)
+        self.assertEqual(movie.currentPixmap().width(), 16)
+        key = button.icon().cacheKey()
+        self.wait_until(lambda: button.icon().cacheKey() != key)
+        self.ui._tabs.setCurrentIndex(0)
+        self.assertEqual(movie.state(), G.QMovie.MovieState.NotRunning)
+        self.ui._tabs.setCurrentIndex(2)
+        self.assertEqual(movie.state(), G.QMovie.MovieState.Running)
 
     def test_project_guidance_follows_the_workflow(self):
         page = self.page

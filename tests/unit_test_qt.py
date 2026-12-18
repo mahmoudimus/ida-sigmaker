@@ -152,6 +152,17 @@ class QtTests(unittest.TestCase):
             self.app.processEvents()
             self.assertGreater(editor._area.height(), 240)
 
+    def test_dense_result_rows(self):
+        W, G, _ = self.ui._qt
+        for tree in (self.ui._search_tree, self.ui._result_tree, self.ui._recent_tree):
+            item = W.QTreeWidgetItem(["0x100", "main"])
+            item.setFont(0, self.ui._mono)
+            tree.addTopLevelItem(item)
+            height = tree.sizeHintForIndex(tree.indexFromItem(item)).height()
+            text = max(tree.fontMetrics().height(), G.QFontMetrics(self.ui._mono).height())
+            self.assertGreaterEqual(height, text)
+            self.assertLessEqual(height, text + 5)
+
     def test_corner_tools_clear_pane(self):
         W = self.ui._qt[0]
         tabs = self.ui._tabs

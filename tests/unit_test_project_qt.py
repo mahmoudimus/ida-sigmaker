@@ -189,6 +189,20 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(page.matched_button.isChecked())
         self.assertEqual(page.selected(), [0])
 
+    def test_dense_project_keeps_decision_visible_with_long_names(self):
+        page = self.page
+        self.dialog.resize(790, 450)
+        self.resolve()
+        items = [page.make_item(row, False) for row in page.rows]
+        for item in items:
+            item.setText(0, "LongSymbol" * 8)
+            item.setText(2, "ExistingSymbol" * 8)
+        page.render_rows(items)
+        self.dialog.grab()
+        self.assertLessEqual(page.widget.layout().spacing(), 5)
+        self.assertEqual(page.tree.horizontalScrollBar().maximum(), 0)
+        self.assertGreaterEqual(page.tree.columnWidth(4), 100)
+
     def test_review_row_padding_and_detail_card(self):
         page = self.page
         self.dialog.resize(720, 440)
@@ -196,7 +210,11 @@ class ProjectTests(unittest.TestCase):
         self.dialog.grab()
         first = page.tree.topLevelItem(0)
         height = page.tree.visualItemRect(first).height()
-        self.assertGreaterEqual(height, page.tree.fontMetrics().height() + 8)
+        text_height = max(page.tree.fontMetrics().height(), self.ui._qt[1].QFontMetrics(first.font(0)).height())
+        self.assertGreaterEqual(height, text_height)
+        self.assertLessEqual(height, max(text_height, page.tree.style().pixelMetric(
+            self.ui._qt[0].QStyle.PixelMetric.PM_IndicatorHeight
+        )) + 5)
         self.assertEqual(page.summary.text(), "first  ·  0x100 → 0xF0")
         self.assertEqual(page.card.geometry().left(), page.pattern.geometry().left())
         self.assertEqual(page.card.geometry().right(), page.pattern.geometry().right())

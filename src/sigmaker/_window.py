@@ -225,6 +225,13 @@ class SigMakerContent:
         label.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
         return label
 
+    @staticmethod
+    def _style_tree(tree):
+        tree.setRootIsDecorated(False)
+        tree.setAlternatingRowColors(True)
+        tree.setUniformRowHeights(True)
+        tree.setStyleSheet("QTreeWidget::item { padding: 1px 4px; }")
+
     def _tree(self, left, right):
         W, _, C = self._qt
 
@@ -238,16 +245,9 @@ class SigMakerContent:
                     return
                 super().keyPressEvent(event)
 
-        class PaddedRows(W.QStyledItemDelegate):
-            def sizeHint(self, option, index):
-                return super().sizeHint(option, index) + C.QSize(10, 6)
-
         tree = ResultTree()
-        tree.setItemDelegate(PaddedRows(tree))
+        self._style_tree(tree)
         tree.setHeaderLabels([left, right])
-        tree.setRootIsDecorated(False)
-        tree.setAlternatingRowColors(True)
-        tree.setUniformRowHeights(True)
         tree.header().setSectionResizeMode(0, W.QHeaderView.ResizeMode.ResizeToContents)
         tree.itemActivated.connect(self._on_row_activated)
         return tree
@@ -456,6 +456,7 @@ class SigMakerContent:
         editor._status(status + editor._suffix())
 
     def _build_search(self, layout, container):
+        layout.setSpacing(4)
         W, _, C = self._qt
         self._search_edit = W.QLineEdit()
         # The default 32,767 characters can silently turn a range into a prefix.

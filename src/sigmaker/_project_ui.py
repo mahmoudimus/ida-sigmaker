@@ -290,6 +290,8 @@ class _ProjectPage:
         self.closed = False
         widget.destroyed.connect(self.close)
         layout = W.QVBoxLayout(widget)
+        layout.setSpacing(4)
+        layout.setContentsMargins(8, 8, 8, 8)
 
         def bar():
             line = W.QHBoxLayout()
@@ -402,17 +404,14 @@ class _ProjectPage:
         self.name_help.hide()
         self.resolve = action(line, "Resolve all", self.refresh)
         self.tree = W.QTreeWidget()
-        self.tree.setRootIsDecorated(False)
-        self.tree.setAlternatingRowColors(True)
-        self.tree.setUniformRowHeights(True)
-        self.tree.setStyleSheet("QTreeWidget::item { padding: 4px; }")
+        host._style_tree(self.tree)
         self.tree.setColumnCount(5)
         self.tree.currentItemChanged.connect(self.detail)
         self.tree.itemChanged.connect(self.count)
         layout.addWidget(self.tree, 1)
         self.card = panel()
         detail = W.QVBoxLayout(self.card)
-        detail.setContentsMargins(12, 7, 12, 7)
+        detail.setContentsMargins(8, 4, 8, 4)
         detail.setSpacing(3)
         self.summary = host._label("")
         self.summary.setFont(host._mono)
@@ -758,9 +757,20 @@ class _ProjectPage:
             items = [self.make_item(row, self.reviewing) for row in self.rows]
         self.tree.addTopLevelItems(items)
         self.tree.blockSignals(False)
-        for col in range(5):
+        # Keep Decision visible. Long names have full tooltips and the user
+        # can still resize individual columns after the initial fit.
+        names = (0, 3 if self.reviewing else 2)
+        for col in range(4):
             self.tree.resizeColumnToContents(col)
-            self.tree.setColumnWidth(col, min(self.tree.columnWidth(col) + 10, 245))
+        available = self.tree.viewport().width() - 16  # allow for the scrollbar
+        available -= sum(self.tree.columnWidth(i) for i in range(4) if i not in names)
+        decision = min(160, max(100, self.tree.sizeHintForColumn(4)))
+        self.tree.setColumnWidth(4, decision)
+        budget = available - decision
+        for remaining, col in zip((2, 1), sorted(names, key=self.tree.columnWidth)):
+            width = min(self.tree.columnWidth(col), max(100, budget // remaining))
+            self.tree.setColumnWidth(col, width)
+            budget -= width
         self.filter.blockSignals(True)
         self.filter.clear()
         self.filter.addItem(f"All ({len(self.rows)})", "")

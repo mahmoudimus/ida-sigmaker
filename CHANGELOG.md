@@ -2,12 +2,24 @@
 
 All notable user-visible changes to this plugin are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.0-rc.1] - Pending
+
+See the [migration guide](docs/migration-v2.md) for shortcut mappings,
+script compatibility and rollback, and the [README](README.md) for setup.
+
+### Backwards compatibility
+
+- The public Python generation, search and formatting APIs and all four output formats remain compatible with 1.17.2. The assembled standalone file retains the `class Profiler:` boundary for embedders. Headless search still defaults to silent progress.
+
+### Breaking changes
+
+- **Ctrl-Alt-S** and `pysigmaker:show` open or focus the floating window. The modal launcher is gone. Macros that confirmed the form need to invoke an action such as `pysigmaker:create_cursor` directly.
+- Manual source installs require the assembled `dist/sigmaker.py` from `python tools/build_standalone.py`. Renaming `src/sigmaker/__init__.py` alone omits the UI modules.
 
 ### Changed
 
 - Code and signatures follow IDA’s disassembly font. If unavailable, SigMaker prefers JetBrains Mono, Cascadia Mono and IBM Plex Mono before platform defaults.
-- **Ctrl-Alt-S** opens or focuses SigMaker. **Ctrl-Alt-F** opens Search. Assign a shortcut to **Signature at cursor** in IDA to generate and copy in one step. The Create menu keeps cursor, function, xref and selection actions together. Settings persist across sessions.
+- **Ctrl-Alt-F** opens Search. Assign a shortcut to **Signature at cursor** in IDA to generate and copy in one step. The Create menu keeps cursor, function, xref and selection actions together. Settings persist across sessions.
 - Inspect one output format at a time and switch formats without rerunning generation. Search keeps its own results. Recent signatures remain available during the session.
 - Project groups import actions by source. About and Settings have more space between them and the tab border.
 - Project scans copied bytes in a background worker and supports cancellation. Project marks a signature ambiguous after two matches. Search and the Python search APIs still return every match.

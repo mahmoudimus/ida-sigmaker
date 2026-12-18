@@ -1,17 +1,66 @@
-# Signature Maker Plugin for IDA Pro 9.0+
+# SigMaker for IDA Pro 9.0+
 
 <img src="https://github.com/mahmoudimus/ida-sigmaker/blob/main/assets/sigmaker-logo.png?raw=true" width="104px" height="100px" alt="Magnifying glass with the word 'sigmaker' and a cross-hair over the 'A' in sigmaker" /> [![ida-sigmaker tests](https://github.com/mahmoudimus/ida-sigmaker/actions/workflows/python.yml/badge.svg)](https://github.com/mahmoudimus/ida-sigmaker/actions/workflows/python.yml) [![coverage](https://codecov.io/gh/mahmoudimus/ida-sigmaker/branch/main/graph/badge.svg)](https://codecov.io/gh/mahmoudimus/ida-sigmaker)
 
-An IDA Pro 9.0+ zero-dependency cross-platform signature maker plugin with optional SIMD (e.g. AVX2/NEON/SSE2) speedups that works on macOS, Linux, and Windows. SigMaker includes processor-aware operand wildcarding for x86, x64, ARM, and MIPS binaries. The primary goal of this plugin is to work with future versions of IDA without needing to compile against the IDA SDK, while allowing easier community contributions.
+SigMaker turns instructions or selected bytes into a signature you can search
+for in another build. Edit wildcards in **Create**, check matches in **Search**
+and use **Project** to review names before applying them to a new database.
+The standalone plugin runs on Windows, macOS and Linux with IDAPython and
+no third-party dependencies.
 
-Background reading on [mahmoudimus.com](https://mahmoudimus.com):
+**2.0.0-rc.1** · [Try the release candidate](#quickstart) ·
+[Upgrading from 1.x](docs/migration-v2.md) · [Changelog](CHANGELOG.md)
 
-- [IDA Pro and Cython: super-charging the work-horse of reverse engineering](https://mahmoudimus.com/blog/2025/08/ida-pro-and-cython-super-charging-the-work-horse-of-reverse-engineering/): how the optional SIMD speedups were built.
-- [Growing a unique function signature without rescanning the binary](https://mahmoudimus.com/blog/2026/05/growing-a-unique-function-signature-without-rescanning-the-binary/): the search algorithm, with interactive visualizations.
-- [How do you know your Cython hot loop is fast enough?](https://mahmoudimus.com/blog/2026/05/how-do-you-know-your-cython-hot-loop-is-fast-enough/): how I confirmed those kernels are already optimal (memory-bound, not compute-bound).
+![Create showing instruction operands and the editable signature](assets/ux/create.png)
+
+## Quickstart
+
+To test [PR #106](https://github.com/mahmoudimus/ida-sigmaker/pull/106),
+use the standalone plugin. The latest stable download and HCLI install target
+published releases. You can skip PyPI entirely for this test.
+
+1. Sign in to GitHub and open the **ida-sigmaker tests** run for the latest
+   PR commit under [Actions](https://github.com/mahmoudimus/ida-sigmaker/actions/workflows/python.yml).
+   Download **sigmaker-standalone** under **Artifacts** and extract `sigmaker.py`.
+   You can also [build it locally](#build-from-source) from the PR checkout.
+2. Close IDA. If HCLI manages your plugin, use a separate IDA user directory
+   for the test. Otherwise, move any existing manual copy out of the
+   [plugins directory](#need-to-find-your-plugin-directory). Copy the new
+   `sigmaker.py` into the test plugins directory and restart IDA.
+3. Open a copy of your database. Place the cursor on an instruction with no selection and
+   press **Ctrl-Alt-S**. Hover over **Settings…** to verify **2.0.0-rc.1**.
+4. In **Create**, click **Generate at cursor**. Click a byte to toggle a
+   wildcard, then choose **Find matches**. Double-click a result to jump to it.
+   Return to **Create** and click **Copy** to copy the edited pattern.
+
+![The default compact editor groups bytes by instruction](assets/ux/compact.png)
+
+Turn on **Show operands** for the expanded view at the top of this page.
+SigMaker remembers your choice.
+
+## Compatibility with 1.x
+
+The [public Python API](#stability-contract), default signature generation
+and four output formats remain compatible. The interactive workflow changed.
+
+- **Ctrl-Alt-S** still launches SigMaker. The old dialog is now a floating
+  window. Opening or focusing it leaves the clipboard unchanged. Macros
+  that confirmed the old dialog after `pysigmaker:show` need updating.
+- For one-step generation and copying, right-click in disassembly and choose
+  **SigMaker → Signature at cursor**. Assign a shortcut to
+  `pysigmaker:create_cursor` in IDA if you want one.
+- **Ctrl-Alt-F** is new. It focuses **Search** when the window is open and
+  opens a compact search dialog when the window is closed.
+
+If you embed SigMaker, keep using the [standalone file or Python package](#gui-and-headless-embedding).
+The generated file preserves the `class Profiler:` boundary for hosts that
+extract the engine. See the [migration guide](docs/migration-v2.md) for
+action IDs, settings and rollback.
 
 ## Table of contents
 
+- [Quickstart](#quickstart)
+- [Compatibility with 1.x](#compatibility-with-1x)
 - [Installation](#installation)
   - [Quick Install](#quick-install)
   - [Build from source](#build-from-source)
@@ -43,7 +92,8 @@ Background reading on [mahmoudimus.com](https://mahmoudimus.com):
 
 ## Installation
 
-sigmaker's main value proposition is its cross-platform (Windows, macOS, Linux) Python 3 support. It uses zero third party dependencies, making the code both portable and easy to install.
+For the release candidate, follow the [quickstart](#quickstart).
+Quick Install and HCLI below cover stable releases.
 
 ### Quick Install
 
@@ -52,13 +102,10 @@ sigmaker's main value proposition is its cross-platform (Windows, macOS, Linux) 
 3. Optionally, run `pip install sigmaker` in IDA’s Python environment for SIMD speedups.
 4. Restart IDA Pro.
 
-For a development build, open the [CI run](https://github.com/mahmoudimus/ida-sigmaker/actions/workflows/python.yml)
-for the pull request or `main` commit you want. Download **sigmaker-standalone**
-under **Artifacts** and extract `sigmaker.py`. GitHub requires sign-in for CI
-downloads. Tagged releases attach the tested file directly.
-
 ### Build from source
 
+Check out the revision you want to test. For PR #106, use the
+[`diff/sigmaker-ux` branch](https://github.com/mahmoudimus/ida-sigmaker/tree/diff/sigmaker-ux).
 Run this command from the repository root with Python 3.10 or newer.
 
 ```bash
@@ -111,12 +158,14 @@ Default location:
 
 ## SIMD Speedups
 
-An HCLI install pulls in the matching `sigmaker` wheel automatically. For a
-manual or standalone `sigmaker.py` install, run `pip install sigmaker` in
+HCLI installs the matching `sigmaker` wheel automatically for stable releases.
+For a manual install of a stable release, run `pip install sigmaker` in
 IDA's Python environment. On supported Windows, Linux, and macOS systems, pip
 selects the wheel for the active CPython version and architecture. SigMaker
-uses the extension automatically when it is available and shows its status in
-the top-right menu bar:
+uses the extension automatically when available. In 2.0, hover over
+**Settings…** to see the loaded version and either **SIMD** or **no SIMD**.
+For the release candidate, you can keep using the pure Python fallback
+until a matching wheel is published.
 
 ### Compatibility and updates
 
@@ -145,14 +194,6 @@ dialog outside the graphical plugin. An absent extension is bypassed silently;
 a discovered stale or incompatible extension is logged, then bypassed
 automatically.
 
-### SIMD Enabled
-
-![](./assets/simd_enabled.png)
-
-### No SIMD Speedups
-
-![](./assets/no_simd_speedup.png)
-
 ## Requirements
 
 - IDA Pro 9.0+
@@ -178,13 +219,10 @@ decoding rather than processor mocks alone.
 
 ## What is a "sigmaker"?
 
-Sigmaker stands for "signature maker." It enables users to create unique binary pattern signatures that can identify specific addresses or routines within a binary, even after the binary has been updated.
-
-In malware analysis or binary reverse engineering, a common challenge is pinpointing an important address, such as a function or global variable. However, when the binary is updated, all the effort spent identifying these locations can be lost if their addresses change.
-
-To preserve this work, reverse engineers take advantage of the fact that most programs do not change drastically between updates. While some functions or data may be modified, much of the binary remains the same. Most often, previously identified addresses are simply relocated. This is where `sigmaker` comes in.
-
-Sigmaker lets you create unique patterns to track important parts of a program, making your analysis more resilient to updates. By generating signatures for specific functions, data references, or other critical locations, you can quickly relocate these points in a new version of the binary, saving time and effort in future reverse engineering tasks.
+SigMaker stands for “signature maker.” A signature is a sequence of bytes with optional wildcards. For example,
+`E8 ? ? ? ? 48 89 C7` lets the four bytes after `E8` vary. This can help
+you find the same code after a rebuild changes a call target. Check the
+matches in each build before relying on the result.
 
 ## Usage
 
@@ -288,6 +326,8 @@ the row to jump to the reference.
 
 ### Signature searching
 
+[View the Search tab and match list](assets/ux/search.png)
+
 Press **Ctrl-Alt-F** to focus the **Search** tab. If the floating window is
 closed, this shortcut opens a compact search dialog. Paste a signature in any
 of the four formats above and press **Enter**. Enable **Current segment only**
@@ -309,6 +349,8 @@ best exact run is very common can be substantially slower without SIMD.
 
 ### Carry names across builds with Project
 
+[Project table](assets/ux/project.png) · [Import preview](assets/ux/import.png) · [Rename review](assets/ux/rename.png)
+
 1. On **Create**, choose **Add to project…** to name the edited signature.
    Or open **Project → Named table…** and enter one line per signature,
    such as `Game::Player::Tick = 48 8B ? 90`. In a table, use
@@ -323,9 +365,9 @@ best exact run is very common can be substantially slower without SIMD.
    Use **Resolve all** to refresh matches after editing the database.
 4. Choose **Review renames…** and compare **Match** with **Rename at**.
    **Matched address** (the default) names the first byte of the match.
-   Choose **Containing function** to name the function entry instead. For
-   example, a match at `0x1040` in a function starting at `0x1000` proposes
-   renaming `0x1000`. A match outside a function or in a shared tail with
+   Choose **Containing function** to name the function entry instead. In the
+   [example](assets/ux/rename.png), `Player::Tick` matches at `0x140001012`,
+   two bytes past the entry at `0x140001010`. A match outside a function or in a shared tail with
    multiple owners cannot identify a single function. Both modes require a
    unique match. Changing modes clears your selections and the override.
    Check each destination before selecting it. Duplicate names, conflicting
@@ -392,6 +434,12 @@ up to ten signatures in memory for the current session. SigMaker does not
 create or require a SQLite database.
 
 ## Performance
+
+### Background reading
+
+- [IDA Pro and Cython: super-charging the work-horse of reverse engineering](https://mahmoudimus.com/blog/2025/08/ida-pro-and-cython-super-charging-the-work-horse-of-reverse-engineering/) covers how the optional SIMD speedups were built.
+- [Growing a unique function signature without rescanning the binary](https://mahmoudimus.com/blog/2026/05/growing-a-unique-function-signature-without-rescanning-the-binary/) explains the search algorithm, with interactive visualizations.
+- [How do you know your Cython hot loop is fast enough?](https://mahmoudimus.com/blog/2026/05/how-do-you-know-your-cython-hot-loop-is-fast-enough/) shows how I measured the memory bandwidth limit.
 
 SigMaker's "find the shortest unique signature for the current function" search has been heavily optimized. On a real 16 MB module, a single worst-case function search once took **462 seconds (7.7 minutes)**. A stack of four optimizations brought the heaviest searches down to the tens-of-seconds range and typical ones to near-instant. One user [reported](https://github.com/mahmoudimus/ida-sigmaker/issues/27#issuecomment-4577775008) the progress wait-box now "barely show[s] up for a 26 byte signature."
 

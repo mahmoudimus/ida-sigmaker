@@ -250,6 +250,9 @@ class QtTests(unittest.TestCase):
         self.assertNotIn("Tester", text)
         self.assertNotIn("Contribution", text)
         self.assertIn("Thanks for all the testing!", [label.text() for label in labels])
+        self.assertIn("SIMD", text)
+        self.assertTrue("Enabled" in text or "Unavailable" in text or "Disabled" in text)
+        self.assertIn("SIMD", about.toolTip())
         box.findChild(W.QPushButton).click()
         self.assertFalse(box.isVisible())
         settings.click()
@@ -821,17 +824,12 @@ class QtTests(unittest.TestCase):
         original = sm.WildcardPolicy(frozenset({1}))
         edited = sm.WildcardPolicy(frozenset({3}), True, True)
 
-        def accept_child():
-            sm.WildcardPolicy.set_current(edited)
-            return 1
-
         for accepted in (False, True):
             store = sm.InMemorySettingsStore()
             before = store.load()
             with sm.WildcardPolicy.use(original), patch.object(
-                sm, "ConfigureOperandWildcardBitmaskForm"
-            ) as child:
-                child.return_value.Execute.side_effect = accept_child
+                sm.WildcardOperandsDialog, "edit", return_value=edited
+            ):
                 instance = sm.SettingsDialog(store, parent=self.dialog)
                 instance.scope_segment.setChecked(True)
                 instance.project_cache.setValue(512)
@@ -862,6 +860,42 @@ class QtTests(unittest.TestCase):
             self.assertTrue(sm.SettingsDialog.edit(store, parent=self.dialog))
         with patch.object(W.QDialog, "exec", return_value=int(W.QDialog.DialogCode.Rejected)):
             self.assertFalse(sm.SettingsDialog.edit(store, parent=self.dialog))
+
+    def test_wildcard_operands_dialog_is_two_column_and_preserves_cancel(self):
+        sm = self.sm
+        W = self.ui._qt[0]
+        initial = sm.WildcardPolicy(frozenset({1, 20}))
+        with patch.object(sm.idaapi, "ph_get_id", return_value=sm.idaapi.PLFM_386):
+            instance = sm.WildcardOperandsDialog(initial, parent=self.dialog)
+            grid = instance.dialog.findChild(W.QGridLayout)
+            self.assertEqual(grid.columnCount(), 2)
+            self.assertEqual(grid.rowCount(), 9)
+            self.assertEqual(len(instance.checks), 16)
+            self.assertIsNone(instance.a64_offsets)
+            instance.checks[1].setChecked(False)
+            instance.checks[13].setChecked(True)
+            self.assertEqual(instance.policy().allowed_types, frozenset({13, 20}))
+            instance.dialog.setParent(None)
+
+        with patch.object(
+            sm.idaapi, "ph_get_id", return_value=sm.idaapi.PLFM_ARM
+        ), patch.object(sm.idaapi, "inf_is_64bit", return_value=True):
+            instance = sm.WildcardOperandsDialog(initial, parent=self.dialog)
+            grid = instance.dialog.findChild(W.QGridLayout)
+            self.assertEqual(grid.columnCount(), 2)
+            self.assertEqual(grid.rowCount(), 7)
+            self.assertIsNotNone(instance.a64_offsets)
+            self.assertIsNotNone(instance.a64_registers)
+            instance.a64_offsets.setChecked(True)
+            self.assertTrue(instance.policy().aarch64_struct_offsets)
+            instance.dialog.setParent(None)
+
+        with patch.object(
+            W.QDialog, "exec", return_value=int(W.QDialog.DialogCode.Rejected)
+        ):
+            self.assertEqual(
+                sm.WildcardOperandsDialog.edit(initial, parent=self.dialog), initial
+            )
 
     def test_settings_dialog_shows_simd_status_and_handles_qss_dark_theme(self):
         sm = self.sm

@@ -15,7 +15,6 @@ from . import (
     GeneratedSignature,
     PLUGIN_AUTHOR,
     PLUGIN_VERSION,
-    SIMD_SPEEDUP_AVAILABLE,
     SearchResults,
     SigMakerPlugin,
     SigMakerSettings,
@@ -33,10 +32,10 @@ from . import (
     _SETTINGS_UNSET_MASK,
     _Speedups,
     _database_span_bytes,
-    _edit_current_operand_policy,
     _func_name_suffix,
     _load_qt,
     _plain_tooltip,
+    _wildcard_operand_specs,
     defined_byte_count,
 )
 from ._editor import _SignatureEditor
@@ -110,16 +109,20 @@ class SigMakerContent:
                 f"QToolButton:hover, QToolButton:focus {{ border-color: {self._theme.highlight}; }}"
                 f"QToolButton:pressed {{ background: {self._theme.midlight}; }}"
             )
+            simd_tip = (
+                f"SigMaker v{PLUGIN_VERSION} · "
+                f"{'SIMD enabled' if _Speedups.current().available else 'SIMD disabled'}"
+            )
             about = W.QToolButton()
             about.setText("About…")
             about.setStyleSheet(tool_qss)
+            about.setToolTip(simd_tip)
             about.clicked.connect(self._show_about)
             tools.addWidget(about)
             settings = W.QToolButton()
             settings.setText("Settings…")
             settings.setStyleSheet(tool_qss)
-            simd = "SIMD" if SIMD_SPEEDUP_AVAILABLE else "no SIMD"
-            settings.setToolTip(f"SigMaker v{PLUGIN_VERSION} · {simd}")
+            settings.setToolTip(simd_tip)
             settings.clicked.connect(lambda: self._plugin._action_settings())
             tools.addWidget(settings)
             self._tabs.setCornerWidget(corner)
@@ -227,6 +230,17 @@ class SigMakerContent:
         for row, (name, text, url) in enumerate(links, 1):
             details.addWidget(W.QLabel(name), row, 0)
             details.addWidget(link(text, url), row, 1)
+        simd_summary, simd_detail = _simd_status_text()
+        simd_value = simd_summary.split("SIMD speedups ", 1)[-1].capitalize()
+        simd_label = W.QLabel(simd_value)
+        simd_label.setTextFormat(C.Qt.TextFormat.PlainText)
+        simd_label.setTextInteractionFlags(
+            C.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        if simd_detail:
+            simd_label.setToolTip(_plain_tooltip(simd_detail))
+        details.addWidget(W.QLabel("SIMD"), len(links) + 1, 0)
+        details.addWidget(simd_label, len(links) + 1, 1)
         details.setColumnStretch(1, 1)
         header.addLayout(details, 1)
         layout.addLayout(header)
@@ -927,6 +941,133 @@ def _simd_status_text() -> tuple[str, str]:
     return f"SigMaker v{PLUGIN_VERSION} · SIMD speedups unavailable (Python fallback)", ""
 
 
+def _apply_dialog_theme(dialog, qt) -> None:
+    theme = _theme_colors(dialog, qt)
+    if theme.mismatched:
+        dialog.setStyleSheet(
+            f"QGroupBox {{ border: 1px solid {theme.mid}; border-radius: 4px;"
+            " margin-top: 8px; padding-top: 6px; }"
+            f"QGroupBox::title {{ subcontrol-origin: margin; left: 8px;"
+            f" color: {theme.text}; }}"
+            f"QSpinBox {{ background: {theme.base}; color: {theme.text};"
+            f" border: 1px solid {theme.mid}; border-radius: 3px; padding: 1px 4px; }}"
+        )
+
+
+def _exec_modal(dialog, qt) -> bool:
+    exec_fn = dialog.exec if hasattr(dialog, "exec") else dialog.exec_
+    return exec_fn() == int(qt[0].QDialog.DialogCode.Accepted)
+
+
+class WildcardOperandsDialog:
+    """Compact two-column Qt dialog for operand wildcard types."""
+
+    def __init__(self, initial: WildcardPolicy, parent=None) -> None:
+        self._initial = initial
+        self._qt = _load_qt()
+        if self._qt is None:
+            raise RuntimeError("Qt is unavailable")
+        W, _, C = self._qt
+        self.dialog = dialog = W.QDialog(parent)
+        dialog.setObjectName("sigmakerOperands")
+        dialog.setWindowTitle("Wildcardable Operands")
+        _apply_dialog_theme(dialog, self._qt)
+
+        outer = W.QVBoxLayout(dialog)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(8)
+        intro = W.QLabel("Select operand types to wildcard:")
+        intro.setTextFormat(C.Qt.TextFormat.PlainText)
+        outer.addWidget(intro)
+
+        common, arch, has_aarch64 = _wildcard_operand_specs()
+        self.checks = {}
+
+        def make_check(op_type: int, label: str, tip: str):
+            box = W.QCheckBox(label)
+            box.setChecked(op_type in initial.allowed_types)
+            if tip:
+                box.setToolTip(tip)
+            self.checks[op_type] = box
+            return box
+
+        box = W.QGroupBox("Operand types")
+        grid = W.QGridLayout(box)
+        grid.setContentsMargins(8, 6, 8, 6)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(2)
+        if arch:
+            for row, spec in enumerate(common):
+                grid.addWidget(make_check(*spec), row, 0)
+            for row, spec in enumerate(arch):
+                grid.addWidget(make_check(*spec), row, 1)
+        else:
+            for index, spec in enumerate(common):
+                grid.addWidget(make_check(*spec), index // 2, index % 2)
+        outer.addWidget(box)
+
+        self.a64_offsets = self.a64_registers = None
+        if has_aarch64:
+            a64 = W.QGroupBox("AArch64 field wildcards")
+            row = W.QHBoxLayout(a64)
+            row.setContentsMargins(8, 4, 8, 4)
+            row.setSpacing(14)
+            self.a64_offsets = W.QCheckBox("Struct offsets")
+            self.a64_offsets.setChecked(initial.aarch64_struct_offsets)
+            self.a64_offsets.setToolTip(
+                "Wildcard only the bytes holding MOV/MOVK immediates and non-SP "
+                "LDR/STR/LDP/STP offsets. Small MOV literals are masked too."
+            )
+            self.a64_registers = W.QCheckBox("Register fields")
+            self.a64_registers.setChecked(initial.aarch64_register_fields)
+            self.a64_registers.setToolTip(
+                "Wildcard only the bytes holding register fields. "
+                "Use instead of General register for tighter patterns."
+            )
+            row.addWidget(self.a64_offsets)
+            row.addWidget(self.a64_registers)
+            row.addStretch(1)
+            outer.addWidget(a64)
+
+        buttons = W.QDialogButtonBox(
+            W.QDialogButtonBox.StandardButton.Ok
+            | W.QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        outer.addWidget(buttons)
+
+    def policy(self) -> WildcardPolicy:
+        allowed = (self._initial.allowed_types - set(self.checks)) | {
+            op_type for op_type, box in self.checks.items() if box.isChecked()
+        }
+        return dataclasses.replace(
+            self._initial,
+            allowed_types=frozenset(allowed),
+            aarch64_struct_offsets=(
+                self.a64_offsets.isChecked()
+                if self.a64_offsets is not None
+                else self._initial.aarch64_struct_offsets
+            ),
+            aarch64_register_fields=(
+                self.a64_registers.isChecked()
+                if self.a64_registers is not None
+                else self._initial.aarch64_register_fields
+            ),
+        )
+
+    @classmethod
+    def edit(cls, initial: WildcardPolicy, parent=None) -> WildcardPolicy:
+        if _load_qt() is None:
+            return initial
+        instance = cls(initial, parent=parent)
+        dialog = instance.dialog
+        accepted = _exec_modal(dialog, instance._qt)
+        result = instance.policy() if accepted else initial
+        dialog.setParent(None)
+        return result
+
+
 class SettingsDialog:
     """Modal Qt dialog for persistent SigMaker settings."""
 
@@ -947,16 +1088,7 @@ class SettingsDialog:
         self.dialog = dialog = W.QDialog(parent)
         dialog.setObjectName("sigmakerSettings")
         dialog.setWindowTitle("SigMaker Settings")
-        theme = _theme_colors(dialog, self._qt)
-        if theme.mismatched:
-            dialog.setStyleSheet(
-                f"QGroupBox {{ border: 1px solid {theme.mid}; border-radius: 4px;"
-                " margin-top: 8px; padding-top: 6px; }"
-                f"QGroupBox::title {{ subcontrol-origin: margin; left: 8px;"
-                f" color: {theme.text}; }}"
-                f"QSpinBox {{ background: {theme.base}; color: {theme.text};"
-                f" border: 1px solid {theme.mid}; border-radius: 3px; padding: 1px 4px; }}"
-            )
+        _apply_dialog_theme(dialog, self._qt)
         outer = W.QVBoxLayout(dialog)
         outer.setContentsMargins(14, 12, 14, 12)
         outer.setSpacing(10)
@@ -1100,8 +1232,8 @@ class SettingsDialog:
 
     def _on_operand_types(self) -> None:
         initial = self._pending.operand_policy()
-        policy = _edit_current_operand_policy(initial)
-        if policy is not initial:
+        policy = WildcardOperandsDialog.edit(initial, parent=self.dialog)
+        if policy != initial:
             self._pending = self._pending.with_policy(policy)
 
     def save(self) -> None:
@@ -1133,10 +1265,8 @@ class SettingsDialog:
             return False
         instance = cls(store, parent=parent)
         dialog = instance.dialog
-        exec_fn = dialog.exec if hasattr(dialog, "exec") else dialog.exec_
-        accepted = exec_fn() == int(instance._qt[0].QDialog.DialogCode.Accepted)
+        accepted = _exec_modal(dialog, instance._qt)
         if accepted:
             instance.save()
         dialog.setParent(None)
-        dialog.deleteLater()
         return accepted

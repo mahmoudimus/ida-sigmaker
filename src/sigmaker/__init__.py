@@ -7236,151 +7236,53 @@ def _instruction_groups(address: int | None, length: int) -> list[_InstructionGr
     return groups
 
 
-class ConfigureOperandWildcardBitmaskForm(idaapi.Form):
-    """Interactive form to configure wildcardable operands using checkboxes."""
-
-    def __init__(self) -> None:
-        self._has_aarch64_fields = False
-        F = idaapi.Form
-        # Define the form layout
-        form_text = """BUTTON YES* OK
-BUTTON CANCEL Cancel
-Wildcardable Operands
-{FormChangeCb}
-Select operand types that should be wildcarded:
-
-<General Register (al, ax, es, ds...):{opt1}>
-<Direct Memory Reference (DATA) :{opt2}>
-<Memory Ref [Base Reg + Index Reg] :{opt3}>
-<Memory Ref [Base Reg + Index Reg + Displacement] :{opt4}>
-<Immediate Value :{opt5}>
-<Immediate Far Address (CODE) :{opt6}>
-<Immediate Near Address (CODE) :{opt7}>"""
-        registers: typing.List[str] = [
-            "opt1",
-            "opt2",
-            "opt3",
-            "opt4",
-            "opt5",
-            "opt6",
-            "opt7",
-        ]
-
-        # Processor-specific operand types
-        proc_arch = idaapi.ph_get_id()
-        if proc_arch == idaapi.PLFM_386:
-            form_text += """
-<Trace Register :{opt8}>
-<Debug Register :{opt9}>
-<Control Register :{opt10}>
-<Floating Point Register :{opt11}>
-<MMX Register :{opt12}>
-<XMM Register :{opt13}>
-<YMM Register :{opt14}>
-<ZMM Register :{opt15}>
-<Opmask Register :{opt16}>{cWildcardableOperands}>"""
-            registers.extend(
-                [
-                    "opt8",
-                    "opt9",
-                    "opt10",
-                    "opt11",
-                    "opt12",
-                    "opt13",
-                    "opt14",
-                    "opt15",
-                    "opt16",
-                ]
-            )
-        elif proc_arch == idaapi.PLFM_ARM:
-            form_text += """
-<(Unused) :{opt8}>
-<Register list (for LDM/STM) :{opt9}>
-<Coprocessor register list (for CDP) :{opt10}>
-<Coprocessor register (for LDC/STC) :{opt11}>
-<Floating point register list :{opt12}>
-<Arbitrary text stored in the operand :{opt13}>
-<ARM condition as an operand :{opt14}>{cWildcardableOperands}>"""
-            registers.extend(
-                ["opt8", "opt9", "opt10", "opt11", "opt12", "opt13", "opt14"]
-            )
-            if idaapi.inf_is_64bit():
-                # Issue #97. No '#' inside form text: IDA uses it for hints.
-                form_text += """
-
-AArch64 field wildcards (opt-in, issue 97):
-<#Wildcard only the bytes holding MOV/MOVK immediates and non-SP LDR/STR/LDP/STP offsets. Small MOV literals are masked too.#Struct offsets:{a64Offsets}>
-<#Wildcard only the bytes holding register fields. Use instead of General Register for tighter patterns.#Register fields:{a64Registers}>{cAArch64Fields}>"""
-                self._has_aarch64_fields = True
-        elif proc_arch == idaapi.PLFM_PPC:
-            form_text += """
-<Special purpose register :{opt8}>
-<Two FPRs :{opt9}>
-<SH & MB & ME :{opt10}>
-<crfield :{opt11}>
-<crbit :{opt12}>
-<Device control register :{opt13}>{cWildcardableOperands}>"""
-            registers.extend(["opt8", "opt9", "opt10", "opt11", "opt12", "opt13"])
-        else:
-            form_text += """{cWildcardableOperands}>
-"""
-        # Skip o_void visually (>>1) by shifting the bitmask
-        options = WildcardPolicy.current().to_mask() >> 1
-
-        controls = {
-            "FormChangeCb": F.FormChangeCb(self.OnFormChange),
-            "cWildcardableOperands": F.ChkGroupControl(
-                tuple(registers),
-                value=options,
-            ),
-        }
-        if self._has_aarch64_fields:
-            current = WildcardPolicy.current()
-            controls["cAArch64Fields"] = F.ChkGroupControl(
-                ("a64Offsets", "a64Registers"),
-                value=int(current.aarch64_struct_offsets)
-                | (int(current.aarch64_register_fields) << 1),
-            )
-        super().__init__(form_text, controls)
-
-    def OnFormChange(self, fid: int) -> int:
-        """Callback invoked when the form state changes."""
-        current = WildcardPolicy.current()
-        if fid == self.cWildcardableOperands.id:  # type: ignore
-            # re-shift b/c we skipped o_void
-            mask = self.GetControlValue(self.cWildcardableOperands) << 1  # type: ignore
-            WildcardPolicy.set_current(
-                dataclasses.replace(
-                    current,
-                    allowed_types=WildcardPolicy.from_mask(mask).allowed_types,
-                )
-            )
-        elif self._has_aarch64_fields and fid == self.cAArch64Fields.id:  # type: ignore
-            bits = self.GetControlValue(self.cAArch64Fields)  # type: ignore
-            WildcardPolicy.set_current(
-                dataclasses.replace(
-                    current,
-                    aarch64_struct_offsets=bool(bits & 1),
-                    aarch64_register_fields=bool(bits & 2),
-                )
-            )
-        return 1
-
-
-def _edit_operand_policy(form_factory, initial: WildcardPolicy) -> WildcardPolicy:
-    """Keep live form callbacks local until the parent settings dialog accepts."""
-    with WildcardPolicy.use(initial):
-        form = form_factory()
-        form.Compile()
-        try:
-            return WildcardPolicy.current() if form.Execute() == 1 else initial
-        finally:
-            form.Free()
-
-
-def _edit_current_operand_policy(initial: WildcardPolicy) -> WildcardPolicy:
-    """Open the operand wildcard dialog using the active module's form class."""
-    return _edit_operand_policy(ConfigureOperandWildcardBitmaskForm, initial)
+def _wildcard_operand_specs():
+    """Return ``(common, arch, has_aarch64_fields)`` operand checkbox specs."""
+    common = (
+        (1, "General register", "al, ax, es, ds..."),
+        (2, "Direct memory reference", "DATA"),
+        (3, "Memory [base + index]", ""),
+        (4, "Memory [base + index + disp]", ""),
+        (5, "Immediate value", ""),
+        (6, "Immediate far address", "CODE"),
+        (7, "Immediate near address", "CODE"),
+    )
+    proc_arch = idaapi.ph_get_id()
+    if proc_arch == idaapi.PLFM_386:
+        arch = (
+            (8, "Trace register", ""),
+            (9, "Debug register", ""),
+            (10, "Control register", ""),
+            (11, "Floating point register", ""),
+            (12, "MMX register", ""),
+            (13, "XMM register", ""),
+            (14, "YMM register", ""),
+            (15, "ZMM register", ""),
+            (16, "Opmask register", ""),
+        )
+        return common, arch, False
+    if proc_arch == idaapi.PLFM_ARM:
+        arch = (
+            (8, "(Unused)", ""),
+            (9, "Register list", "LDM/STM"),
+            (10, "Coprocessor register list", "CDP"),
+            (11, "Coprocessor register", "LDC/STC"),
+            (12, "Floating point register list", ""),
+            (13, "Arbitrary operand text", ""),
+            (14, "ARM condition operand", ""),
+        )
+        return common, arch, bool(idaapi.inf_is_64bit())
+    if proc_arch == idaapi.PLFM_PPC:
+        arch = (
+            (8, "Special purpose register", ""),
+            (9, "Two FPRs", ""),
+            (10, "SH & MB & ME", ""),
+            (11, "crfield", ""),
+            (12, "crbit", ""),
+            (13, "Device control register", ""),
+        )
+        return common, arch, False
+    return common, (), False
 
 
 class _ActionHandler(idaapi.action_handler_t):
@@ -8257,6 +8159,7 @@ from ._window import (
     SigMakerContent,
     SigMakerDialog,
     SigMakerSearchDialog,
+    WildcardOperandsDialog,
 )
 
 

@@ -9716,23 +9716,6 @@ class TestOperandSettings(CoveredUnitTest):
             self.assertEqual(restored.to_config().wildcard_struct_offsets, offsets)
             self.assertEqual(restored.to_config().wildcard_register_fields, registers)
 
-    def test_cancel_discards_operand_edits(self):
-        original = sigmaker.WildcardPolicy(frozenset({1}))
-        edited = sigmaker.WildcardPolicy(frozenset({3}), True, True)
-        form = MagicMock()
-
-        def cancel():
-            sigmaker.WildcardPolicy.set_current(edited)
-            return 0
-
-        form.Execute.side_effect = cancel
-        with sigmaker.WildcardPolicy.use(original):
-            self.assertEqual(
-                sigmaker._edit_operand_policy(lambda: form, original), original
-            )
-            self.assertIs(sigmaker.WildcardPolicy.current(), original)
-        form.Free.assert_called_once_with()
-
 
 class TestSettingsStores(CoveredUnitTest):
     def test_project_cache_limit_round_trip_and_legacy_defaults(self):

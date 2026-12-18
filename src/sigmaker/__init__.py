@@ -811,6 +811,26 @@ class InMemoryBuffer:
     def imagebase(self) -> int:
         return idaapi.get_imagebase()
 
+    def _report_segment_load(
+        self,
+        title: str,
+        loaded: int,
+        total: int,
+        last_update: list[float],
+    ) -> None:
+        ui = UIServices.current()
+        now = time.monotonic()
+        if last_update[0] < 0 or now - last_update[0] >= self._PROGRESS_INTERVAL_S:
+            last_update[0] = now
+            ui.replace_progress_message(
+                f"{title}\n\n"
+                "Loading searchable segments...\n"
+                f"{loaded / 1048576:.1f} / {total / 1048576:.1f} MiB\n\n"
+                "Press Cancel to stop"
+            )
+        if ui.cancel_requested():
+            raise UserCanceledError("Segment load canceled")
+
     def _read_segment_into(
         self,
         start_ea: int,
@@ -823,48 +843,19 @@ class InMemoryBuffer:
     ) -> int:
         if size <= 0:
             return 0
-        buf = self._buffer
-        seg_start = len(buf)
-        if title is None or size <= self._LOAD_CHUNK_SIZE:
-            if title is not None:
-                ui = UIServices.current()
-                now = time.monotonic()
-                if last_update[0] < 0 or now - last_update[0] >= self._PROGRESS_INTERVAL_S:
-                    last_update[0] = now
-                    ui.replace_progress_message(
-                        f"{title}\n\n"
-                        "Loading searchable segments...\n"
-                        f"{loaded_before / 1048576:.1f} / {total_bytes / 1048576:.1f} MiB\n\n"
-                        "Press Cancel to stop"
-                    )
-                if ui.cancel_requested():
-                    raise UserCanceledError("Segment load canceled")
-            data = idaapi.get_bytes(start_ea, size)
-            if data:
-                self._segments.append((seg_start, start_ea, len(data)))
-                buf.extend(data)
-                return len(data)
-            return 0
-
-        ui = UIServices.current()
+        chunk_size = size if title is None else self._LOAD_CHUNK_SIZE
+        seg_start = len(self._buffer)
         read_total = 0
         while read_total < size:
-            now = time.monotonic()
-            if last_update[0] < 0 or now - last_update[0] >= self._PROGRESS_INTERVAL_S:
-                last_update[0] = now
-                ui.replace_progress_message(
-                    f"{title}\n\n"
-                    "Loading searchable segments...\n"
-                    f"{(loaded_before + read_total) / 1048576:.1f} / {total_bytes / 1048576:.1f} MiB\n\n"
-                    "Press Cancel to stop"
+            if title is not None:
+                self._report_segment_load(
+                    title, loaded_before + read_total, total_bytes, last_update
                 )
-            if ui.cancel_requested():
-                raise UserCanceledError("Segment load canceled")
-            want = min(self._LOAD_CHUNK_SIZE, size - read_total)
+            want = min(chunk_size, size - read_total)
             chunk = idaapi.get_bytes(start_ea + read_total, want)
             if not chunk:
                 break
-            buf.extend(chunk)
+            self._buffer.extend(chunk)
             read_total += len(chunk)
             if len(chunk) < want:
                 break

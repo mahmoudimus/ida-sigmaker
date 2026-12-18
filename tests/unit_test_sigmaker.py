@@ -5182,6 +5182,40 @@ class TestXrefFinderCancellation(CoveredUnitTest):
             [None, None],
         )
 
+    def test_segment_load_reports_progress_and_honors_cancel(self):
+        seg = types.SimpleNamespace(start_ea=0x1000, end_ea=0x1000 + 1024)
+        messages: list[str] = []
+        canceled = [False]
+        ui = sigmaker.UIServices(
+            progress=_RecordingXrefProgressScope,
+            cancel_requested=lambda: canceled[0],
+            replace_progress_message=messages.append,
+            allow_nested_progress=False,
+        )
+
+        def read_bytes(ea, size):
+            if ea == 0x1000:
+                canceled[0] = True
+            return b"\x90" * size
+
+        with sigmaker.UIServices.use(ui), sigmaker._segment_load_progress_scope(
+            "Find shortest XREF signature"
+        ), patch.object(
+            sigmaker.InMemoryBuffer, "_LOAD_CHUNK_SIZE", 256
+        ), patch.object(
+            sigmaker.idaapi, "get_first_seg", return_value=seg
+        ), patch.object(
+            sigmaker.idaapi, "get_next_seg", return_value=None
+        ), patch.object(
+            sigmaker.idaapi, "get_bytes", side_effect=read_bytes
+        ), patch.object(
+            sigmaker.idaapi, "get_input_file_path", return_value="/tmp/fake"
+        ):
+            with self.assertRaises(sigmaker.UserCanceledError):
+                sigmaker.InMemoryBuffer.load(mode=sigmaker.InMemoryBuffer.LoadMode.SEGMENTS)
+
+        self.assertTrue(any("Loading searchable segments" in m for m in messages))
+
     def test_cancel_during_xref_enumeration_skips_signature_generation(self):
         finder = self._finder()
 
@@ -9681,6 +9715,30 @@ class TestOperandSettings(CoveredUnitTest):
             self.assertEqual(restored.operand_policy(), policy)
             self.assertEqual(restored.to_config().wildcard_struct_offsets, offsets)
             self.assertEqual(restored.to_config().wildcard_register_fields, registers)
+
+    def test_settings_form_shows_simd_status(self):
+        captured: list[str] = []
+
+        class Capturer:
+            def __init__(self, form_text, _controls):
+                captured.append(form_text)
+
+        class CapturingSettingsForm(sigmaker.SettingsForm, Capturer):
+            pass
+
+        store = sigmaker.InMemorySettingsStore()
+        with patch.object(sigmaker.idaapi, "Form", MagicMock()):
+            with _with_test_speedups():
+                CapturingSettingsForm(store)
+            with _without_speedups():
+                CapturingSettingsForm(store)
+            with sigmaker._Speedups.use(sigmaker._Speedups(diagnostic="stale wheel")):
+                CapturingSettingsForm(store)
+
+        self.assertIn("SIMD speedups enabled", captured[0])
+        self.assertIn("SIMD speedups unavailable", captured[1])
+        self.assertIn("SIMD speedups disabled", captured[2])
+        self.assertIn(sigmaker.PLUGIN_VERSION, captured[0])
 
     def test_parent_accepts_or_discards_child_edits(self):
         original = sigmaker.WildcardPolicy(frozenset({1}))

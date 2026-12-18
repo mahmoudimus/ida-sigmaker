@@ -760,6 +760,20 @@ def is_address_marked_as_code(ea: int) -> bool:
     return idaapi.is_code(idaapi.get_flags(ea))
 
 
+_SEGMENT_LOAD_PROGRESS: contextvars.ContextVar[typing.Optional[str]] = (
+    contextvars.ContextVar("_sigmaker_segment_load_progress", default=None)
+)
+
+
+@contextlib.contextmanager
+def _segment_load_progress_scope(title: str) -> typing.Iterator[None]:
+    token = _SEGMENT_LOAD_PROGRESS.set(title)
+    try:
+        yield
+    finally:
+        _SEGMENT_LOAD_PROGRESS.reset(token)
+
+
 # Buffer used to cache the entire database when scanning for signatures.
 @dataclasses.dataclass(slots=True)
 class InMemoryBuffer:
@@ -772,6 +786,9 @@ class InMemoryBuffer:
     class LoadMode(enum.Enum):
         SEGMENTS = "segments"
         FILE = "file"
+
+    _LOAD_CHUNK_SIZE: typing.ClassVar[int] = 4 * 1024 * 1024
+    _PROGRESS_INTERVAL_S: typing.ClassVar[float] = 0.1
 
     file_path: pathlib.Path
     mode: LoadMode = dataclasses.field(default=LoadMode.SEGMENTS)
@@ -794,11 +811,73 @@ class InMemoryBuffer:
     def imagebase(self) -> int:
         return idaapi.get_imagebase()
 
+    def _read_segment_into(
+        self,
+        start_ea: int,
+        size: int,
+        *,
+        total_bytes: int,
+        loaded_before: int,
+        title: typing.Optional[str],
+        last_update: list[float],
+    ) -> int:
+        if size <= 0:
+            return 0
+        buf = self._buffer
+        seg_start = len(buf)
+        if title is None or size <= self._LOAD_CHUNK_SIZE:
+            if title is not None:
+                ui = UIServices.current()
+                now = time.monotonic()
+                if last_update[0] < 0 or now - last_update[0] >= self._PROGRESS_INTERVAL_S:
+                    last_update[0] = now
+                    ui.replace_progress_message(
+                        f"{title}\n\n"
+                        "Loading searchable segments...\n"
+                        f"{loaded_before / 1048576:.1f} / {total_bytes / 1048576:.1f} MiB\n\n"
+                        "Press Cancel to stop"
+                    )
+                if ui.cancel_requested():
+                    raise UserCanceledError("Segment load canceled")
+            data = idaapi.get_bytes(start_ea, size)
+            if data:
+                self._segments.append((seg_start, start_ea, len(data)))
+                buf.extend(data)
+                return len(data)
+            return 0
+
+        ui = UIServices.current()
+        read_total = 0
+        while read_total < size:
+            now = time.monotonic()
+            if last_update[0] < 0 or now - last_update[0] >= self._PROGRESS_INTERVAL_S:
+                last_update[0] = now
+                ui.replace_progress_message(
+                    f"{title}\n\n"
+                    "Loading searchable segments...\n"
+                    f"{(loaded_before + read_total) / 1048576:.1f} / {total_bytes / 1048576:.1f} MiB\n\n"
+                    "Press Cancel to stop"
+                )
+            if ui.cancel_requested():
+                raise UserCanceledError("Segment load canceled")
+            want = min(self._LOAD_CHUNK_SIZE, size - read_total)
+            chunk = idaapi.get_bytes(start_ea + read_total, want)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            read_total += len(chunk)
+            if len(chunk) < want:
+                break
+        if read_total:
+            self._segments.append((seg_start, start_ea, read_total))
+        return read_total
+
     def _load_segments(self):
         """Load all IDA segments into a single contiguous bytearray buffer,
         recording each segment's buffer offset so a match offset can be mapped
         back to its real address (segments need not be contiguous, #68)."""
-        buf = self._buffer
+        title = _SEGMENT_LOAD_PROGRESS.get()
+        segments: list[tuple[int, int]] = []
         seg = idaapi.get_first_seg()
         previous_start: typing.Optional[int] = None
         while seg:
@@ -809,12 +888,21 @@ class InMemoryBuffer:
                     f"0x{start_ea:X} after 0x{previous_start:X}"
                 )
             previous_start = start_ea
-            size = int(seg.end_ea) - start_ea
-            data = idaapi.get_bytes(start_ea, size)
-            if data:
-                self._segments.append((len(buf), start_ea, len(data)))
-                buf.extend(data)
+            segments.append((start_ea, int(seg.end_ea) - start_ea))
             seg = idaapi.get_next_seg(start_ea)
+
+        total_bytes = sum(size for _, size in segments if size > 0)
+        loaded = 0
+        last_update = [-1.0]
+        for start_ea, size in segments:
+            loaded += self._read_segment_into(
+                start_ea,
+                size,
+                total_bytes=total_bytes,
+                loaded_before=loaded,
+                title=title,
+                last_update=last_update,
+            )
 
     def offset_mapper(self) -> typing.Callable[[int], int]:
         """Return a callable that maps ASCENDING buffer offsets to real IDA
@@ -892,10 +980,16 @@ class InMemoryBuffer:
         if seg is None:
             self._load_segments()
             return
-        data = idaapi.get_bytes(seg.start_ea, seg.end_ea - seg.start_ea)
-        if data:
-            self._segments.append((len(self._buffer), int(seg.start_ea), len(data)))
-            self._buffer.extend(data)
+        start_ea = int(seg.start_ea)
+        size = int(seg.end_ea) - start_ea
+        self._read_segment_into(
+            start_ea,
+            size,
+            total_bytes=max(size, 0),
+            loaded_before=0,
+            title=_SEGMENT_LOAD_PROGRESS.get(),
+            last_update=[-1.0],
+        )
 
     def _load_input_file(self):
         """Load the original input file into a buffer."""
@@ -3651,13 +3745,14 @@ class _XrefSearchBuffers:
 
         buf = self._buffers.get(scope_ea)
         if buf is None:
-            if scope_ea is None:
-                buf = InMemoryBuffer.load(mode=InMemoryBuffer.LoadMode.SEGMENTS)
-            else:
-                buf = InMemoryBuffer.load(
-                    mode=InMemoryBuffer.LoadMode.SEGMENTS,
-                    scope_ea=scope_ea,
-                )
+            with _segment_load_progress_scope("Find shortest XREF signature"):
+                if scope_ea is None:
+                    buf = InMemoryBuffer.load(mode=InMemoryBuffer.LoadMode.SEGMENTS)
+                else:
+                    buf = InMemoryBuffer.load(
+                        mode=InMemoryBuffer.LoadMode.SEGMENTS,
+                        scope_ea=scope_ea,
+                    )
             self._buffers[scope_ea] = buf
         return buf
 
@@ -7297,6 +7392,19 @@ class SettingsForm(idaapi.Form):
             name, hint = format_controls[fmt]
             names.append(name)
             choices.append(f"<#{hint}#{_FORMAT_LABELS[fmt]}:{{{name}}}>")
+        speedups = _Speedups.current()
+        if speedups.available:
+            simd_line = f"SigMaker v{PLUGIN_VERSION} - SIMD speedups enabled"
+        elif speedups.diagnostic:
+            simd_line = (
+                f"SigMaker v{PLUGIN_VERSION} - SIMD speedups disabled "
+                "(Python fallback; see Output window)"
+            )
+        else:
+            simd_line = (
+                f"SigMaker v{PLUGIN_VERSION} - SIMD speedups unavailable "
+                "(Python fallback)"
+            )
         form_text = """BUTTON YES* OK
 BUTTON CANCEL Cancel
 SigMaker Settings
@@ -7321,7 +7429,9 @@ Limits and prompts:
 <#Keep complete snapshots up to this size in memory. Larger databases use live reads.#Project cache (MiB, 0 = off):{nProjectCacheMiB}>
 <#Show periodic 'Continue?' prompts while generating#Enable continue prompt:{cEnablePrompt}>
 <#When canceling a unique-signature search, output the partial signature with match count#Output partial signature on cancel:{cOutputPartial}>{cPromptGroup}>
-""" % "\n".join(choices)
+
+%s
+""" % ("\n".join(choices), simd_line)
         self.controls = {
             "FormChangeCb": F.FormChangeCb(self.OnFormChange),
             "cQualityGroup": F.ChkGroupControl(

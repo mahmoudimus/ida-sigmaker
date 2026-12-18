@@ -32,6 +32,148 @@ from . import (
 )
 
 
+@dataclasses.dataclass(frozen=True)
+class _ThemeColors:
+    """Effective colors matching the dialog even under QSS-only themes."""
+
+    dark: bool
+    mismatched: bool
+    alt_mismatch: bool
+    base: str
+    alt_base: str
+    text: str
+    button: str
+    button_text: str
+    mid: str
+    midlight: str
+    highlight: str
+    highlighted_text: str
+    link: str
+    mid_color: object
+
+
+def _mix_colors(G, first, second, weight: float):
+    inv = 1.0 - weight
+    return G.QColor(
+        round(first.red() * inv + second.red() * weight),
+        round(first.green() * inv + second.green() * weight),
+        round(first.blue() * inv + second.blue() * weight),
+    )
+
+
+def _theme_colors(widget, qt) -> _ThemeColors:
+    W, G, _ = qt
+    widget.ensurePolished()
+    pal = widget.palette()
+    app = W.QApplication.instance()
+    app_pal = app.palette() if app is not None else pal
+    Role = G.QPalette.ColorRole
+
+    win = pal.color(Role.Window)
+    if win.alpha() == 0:
+        win = app_pal.color(Role.Window)
+    wtxt = pal.color(Role.WindowText)
+    if wtxt.alpha() == 0:
+        wtxt = app_pal.color(Role.WindowText)
+
+    dark = win.lightness() < wtxt.lightness()
+    app_base = app_pal.color(Role.Base)
+    app_alt = app_pal.color(Role.AlternateBase)
+    app_text = app_pal.color(Role.Text)
+    app_btn = app_pal.color(Role.Button)
+    app_btxt = app_pal.color(Role.ButtonText)
+    app_mid = app_pal.color(Role.Mid)
+    app_hi = app_pal.color(Role.Highlight)
+    app_hi_txt = app_pal.color(Role.HighlightedText)
+    app_link = app_pal.color(Role.Link)
+
+    # Some IDA themes (e.g. IDA 9.1 on Windows, custom CSS themes) style
+    # widgets via QSS while leaving QApplication.palette() on the OS light
+    # theme. palette(...) in widget stylesheets resolves against
+    # QApplication.palette(), so detect polarity disagreement and synthesize
+    # matching colors from the dialog's polished window/text roles.
+    mismatched = (
+        dark != (app_base.lightness() < 128)
+        or dark != (app_btn.lightness() < 128)
+        or dark != (app_btn.lightness() < app_btxt.lightness())
+        or dark != (app_base.lightness() < app_text.lightness())
+    )
+    alt_mismatch = dark != (app_alt.lightness() < 128)
+
+    if mismatched:
+        if dark:
+            base_c = win.lighter(118) if win.lightness() < 20 else win.darker(115)
+            alt_c = _mix_colors(G, win, wtxt, 0.06)
+            btn_c = _mix_colors(G, win, wtxt, 0.10)
+            mid_c = _mix_colors(G, win, wtxt, 0.28)
+            midlight_c = _mix_colors(G, win, wtxt, 0.16)
+            link_c = (
+                app_link
+                if abs(app_link.lightness() - base_c.lightness()) >= 70
+                else G.QColor("#7cb7ff")
+            )
+            hi_fallback, hi_txt_fallback = G.QColor("#2f6fb3"), G.QColor("#ffffff")
+        else:
+            base_c = win.lighter(108)
+            alt_c = _mix_colors(G, win, wtxt, 0.05)
+            btn_c = _mix_colors(G, win, wtxt, 0.08)
+            mid_c = _mix_colors(G, win, wtxt, 0.25)
+            midlight_c = _mix_colors(G, win, wtxt, 0.12)
+            link_c = (
+                app_link
+                if abs(app_link.lightness() - base_c.lightness()) >= 70
+                else G.QColor("#0a58ca")
+            )
+            hi_fallback, hi_txt_fallback = G.QColor("#0078d4"), G.QColor("#ffffff")
+
+        if (
+            abs(app_hi.lightness() - app_hi_txt.lightness()) >= 80
+            and abs(app_hi.lightness() - base_c.lightness()) >= 25
+        ):
+            hi_c, hi_txt_c = app_hi, app_hi_txt
+        else:
+            hi_c, hi_txt_c = hi_fallback, hi_txt_fallback
+
+        return _ThemeColors(
+            dark=dark,
+            mismatched=True,
+            alt_mismatch=True,
+            base=base_c.name(),
+            alt_base=alt_c.name(),
+            text=wtxt.name(),
+            button=btn_c.name(),
+            button_text=wtxt.name(),
+            mid=mid_c.name(),
+            midlight=midlight_c.name(),
+            highlight=hi_c.name(),
+            highlighted_text=hi_txt_c.name(),
+            link=link_c.name(),
+            mid_color=mid_c,
+        )
+
+    alt_hex = (
+        _mix_colors(G, win, wtxt, 0.06 if dark else 0.05).name()
+        if alt_mismatch
+        else app_alt.name()
+    )
+    return _ThemeColors(
+        dark=dark,
+        mismatched=False,
+        alt_mismatch=alt_mismatch,
+        base="palette(base)",
+        alt_base=alt_hex,
+        text="palette(text)",
+        button="palette(button)",
+        button_text="palette(button-text)",
+        mid="palette(mid)",
+        midlight="palette(midlight)",
+        highlight="palette(highlight)",
+        highlighted_text="palette(highlighted-text)",
+        link="palette(link)",
+        mid_color=app_mid,
+    )
+
+
 def _project_worker_types(C):
     """Build the Qt bridge lazily so standalone embedders need no Qt."""
     signal = getattr(C, "Signal", None) or C.pyqtSignal
@@ -305,7 +447,15 @@ class _ProjectPage:
         self.title.setFont(title_font)
         header = bar()
         header.addWidget(self.title, 1)
+        theme = getattr(host, "_theme", None)
+        if not isinstance(theme, _ThemeColors):
+            theme = None
         self.project_help = _project_help_button(*host._qt)
+        self.project_help.setStyleSheet(
+            "QToolButton { background: transparent; border: 1px solid transparent;"
+            " border-radius: 3px; }"
+            f"QToolButton:hover, QToolButton:focus {{ border-color: {theme.highlight if theme else 'palette(highlight)'}; }}"
+        )
         self.project_help.setAccessibleName("Project help")
         self.project_help.setToolTip(
             "A project saves named signatures so you can carry names across builds. "
@@ -327,9 +477,13 @@ class _ProjectPage:
         def panel():
             frame = W.QFrame()
             frame.setObjectName("sigmakerProjectPanel")
+            base = theme.base if theme else "palette(base)"
+            mid = theme.mid if theme else "palette(mid)"
+            text = theme.text if theme else "palette(text)"
             frame.setStyleSheet(
-                "QFrame#sigmakerProjectPanel { background: palette(base);"
-                " border: 1px solid palette(mid); border-radius: 8px; }"
+                f"QFrame#sigmakerProjectPanel {{ background: {base}; color: {text};"
+                f" border: 1px solid {mid}; border-radius: 8px; }}"
+                f" QFrame#sigmakerProjectPanel QLabel {{ background: transparent; color: {text}; }}"
             )
             return frame
 
@@ -355,7 +509,9 @@ class _ProjectPage:
             if i:
                 divider = W.QFrame()
                 divider.setFixedHeight(1)
-                divider.setStyleSheet("background: palette(midlight);")
+                divider.setStyleSheet(
+                    f"background: {theme.midlight if theme else 'palette(midlight)'};"
+                )
                 self.grid.addWidget(divider, 2 * i - 1, 0, 1, 2)
             group = W.QVBoxLayout()
             group.setSpacing(2)
@@ -381,11 +537,14 @@ class _ProjectPage:
         for button, side in ((self.matched_button, "left"), (self.function_button, "right")):
             button.setCheckable(True)
             self.modes.addButton(button)
+            mid = theme.mid if theme else "palette(mid)"
+            highlight = theme.highlight if theme else "palette(highlight)"
+            hi_text = theme.highlighted_text if theme else "palette(highlighted-text)"
             button.setStyleSheet(
-                "QPushButton { padding: 5px 10px; border: 1px solid palette(mid);"
+                f"QPushButton {{ padding: 5px 10px; border: 1px solid {mid};"
                 f" border-top-{side}-radius: 5px; border-bottom-{side}-radius: 5px; }}"
-                "QPushButton:hover, QPushButton:focus { border-color: palette(highlight); }"
-                "QPushButton:checked { background: palette(highlight); color: palette(highlighted-text); }"
+                f"QPushButton:hover, QPushButton:focus {{ border-color: {highlight}; }}"
+                f"QPushButton:checked {{ background: {highlight}; color: {hi_text}; }}"
             )
         self.matched_button.setChecked(True)
         self.filter = W.QComboBox()
@@ -396,7 +555,7 @@ class _ProjectPage:
         self.name_help.hide()
         self.resolve = action(line, "Resolve all", self.refresh)
         self.tree = W.QTreeWidget()
-        host._style_tree(self.tree)
+        host._style_tree(self.tree, theme)
         self.tree.setColumnCount(5)
         self.tree.currentItemChanged.connect(self.detail)
         self.tree.itemChanged.connect(self.count)

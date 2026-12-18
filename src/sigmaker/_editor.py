@@ -20,6 +20,7 @@ from . import (
     _null_progress,
     _plain_tooltip,
 )
+from ._project_ui import _ThemeColors, _theme_colors
 
 
 class _SignatureEditor:
@@ -36,11 +37,11 @@ class _SignatureEditor:
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
         self._mono = G.QFont(host._mono)
-        palette = self.widget.palette()
-        dark = (
-            palette.window().color().lightness()
-            < palette.windowText().color().lightness()
-        )
+        theme = getattr(host, "_theme", None)
+        if not isinstance(theme, _ThemeColors):
+            theme = _theme_colors(self.widget, host._qt)
+        self._theme = theme
+        dark = theme.dark
         self._good = "#74d7ae" if dark else "#126443"
         self._amber = "#ffc271" if dark else "#894600"
         self.groups = []
@@ -62,7 +63,7 @@ class _SignatureEditor:
         def divider():
             rule = W.QFrame()
             rule.setFixedHeight(1)
-            rule.setStyleSheet("background: palette(mid);")
+            rule.setStyleSheet(f"background: {theme.mid};")
             layout.addWidget(rule)
 
         divider()
@@ -87,7 +88,8 @@ class _SignatureEditor:
         self._area = Scroll()
         self._area.setWidgetResizable(True)
         self._area.setStyleSheet(
-            "QScrollArea {background: palette(base); border: 1px solid palette(mid); border-radius: 5px; padding: 2px;}"
+            f"QScrollArea {{background: {theme.base}; border: 1px solid {theme.mid};"
+            " border-radius: 5px; padding: 2px;}"
         )
         self._area.setMinimumHeight(48)
         layout.addWidget(self._area, 1)
@@ -126,11 +128,11 @@ class _SignatureEditor:
                 if side else ""
             )
             button.setStyleSheet(
-                "QPushButton {padding: 4px 10px; background: palette(button); color: palette(button-text);"
-                " border: 1px solid palette(mid);"
+                f"QPushButton {{padding: 4px 10px; background: {theme.button}; color: {theme.button_text};"
+                f" border: 1px solid {theme.mid};"
                 + ("border-left: none;" if index else "") + corners + "}"
-                "QPushButton:checked {background: palette(highlight); color: palette(highlighted-text);}"
-                "QPushButton:hover, QPushButton:focus {border-color: palette(highlight); text-decoration: underline;}"
+                f"QPushButton:checked {{background: {theme.highlight}; color: {theme.highlighted_text};}}"
+                f"QPushButton:hover, QPushButton:focus {{border-color: {theme.highlight}; text-decoration: underline;}}"
             )
             self._buttons.addButton(button)
             choices.addWidget(button)
@@ -148,7 +150,7 @@ class _SignatureEditor:
         self.output = Output()
         self.output.setReadOnly(True)
         self.output.setStyleSheet(
-            "QPlainTextEdit {border: 1px solid palette(mid); border-radius: 2px;}"
+            f"QPlainTextEdit {{border: 1px solid {theme.mid}; border-radius: 2px;}}"
         )
         self.output.setFont(self._mono)
         self._max_height = self.output.maximumHeight()
@@ -164,9 +166,9 @@ class _SignatureEditor:
         self.copy = self._button("Copy", self._copy)
         self.copy.setStyleSheet(
             "QPushButton {padding: 5px 12px; border-radius: 4px; font-weight: bold; "
-            "background: palette(highlight); color: palette(highlighted-text);}"
-            "QPushButton:disabled {background: palette(mid); color: palette(windowText);}"
-            "QPushButton:focus, QPushButton:hover {border: 1px solid palette(windowText);}"
+            f"background: {theme.highlight}; color: {theme.highlighted_text};}}"
+            f"QPushButton:disabled {{background: {theme.mid}; color: {theme.text};}}"
+            f"QPushButton:focus, QPushButton:hover {{border: 1px solid {theme.text};}}"
         )
         self.add = self._button("Add to project…", host._project_page.add_signature)
         actions.addWidget(self.add)
@@ -332,7 +334,7 @@ class _SignatureEditor:
                 grid = self.layout()
                 margins = grid.contentsMargins()
                 painter = G.QPainter(self)
-                pen = G.QPen(self.palette().mid().color())
+                pen = G.QPen(editor._theme.mid_color)
                 pen.setStyle(C.Qt.PenStyle.DotLine)
                 painter.setPen(pen)
                 # Draw between actual rows so compact reflow never leaves stale rules.
@@ -346,17 +348,19 @@ class _SignatureEditor:
 
         panel = Panel()
         panel.setBackgroundRole(G.QPalette.ColorRole.Base)
+        theme = self._theme
         panel.setStyleSheet(
-            """
-            QLabel {background: transparent; color: palette(text);}
-            QPushButton#byte { border: 1px solid palette(mid); border-radius: 4px;
-                               color: palette(button-text); background: palette(button); padding: 0; }
-            QPushButton#byte:checked { background: palette(base); color: palette(text);
-                                       border: 1px dashed palette(highlight); font-weight: bold; }
-            QPushButton#byte:hover, QPushButton#byte:focus, QPushButton#byte[span="true"] {
-                border: 2px solid palette(highlight); }
-            QPushButton#mnemonic { border: none; color: palette(link); font-weight: bold; padding: 0; }
-            QPushButton#mnemonic:hover, QPushButton#mnemonic:focus { text-decoration: underline; }
+            f"""
+            QWidget {{ background: {theme.base}; color: {theme.text}; }}
+            QLabel {{background: transparent; color: {theme.text};}}
+            QPushButton#byte {{ border: 1px solid {theme.mid}; border-radius: 4px;
+                               color: {theme.button_text}; background: {theme.button}; padding: 0; }}
+            QPushButton#byte:checked {{ background: {theme.base}; color: {theme.text};
+                                       border: 1px dashed {theme.highlight}; font-weight: bold; }}
+            QPushButton#byte:hover, QPushButton#byte:focus, QPushButton#byte[span="true"] {{
+                border: 2px solid {theme.highlight}; }}
+            QPushButton#mnemonic {{ border: none; color: {theme.link}; font-weight: bold; padding: 0; }}
+            QPushButton#mnemonic:hover, QPushButton#mnemonic:focus {{ text-decoration: underline; }}
             """
         )
         self._grid = grid = W.QGridLayout(panel)

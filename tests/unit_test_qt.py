@@ -716,6 +716,105 @@ class QtTests(unittest.TestCase):
         ui._tabs.setCurrentIndex(0)
         self.assertEqual(ui._result_tree.topLevelItem(0).text(1), "48 8B 01")
 
+    def test_qss_dark_theme_on_light_palette_stays_readable(self):
+        W, G, _ = self.ui._qt
+        orig_palette = self.app.palette()
+        orig_sheet = self.app.styleSheet()
+        light = G.QPalette(orig_palette)
+        Role = G.QPalette.ColorRole
+        light.setColor(Role.Window, G.QColor("#f0f0f0"))
+        light.setColor(Role.WindowText, G.QColor("#000000"))
+        light.setColor(Role.Base, G.QColor("#ffffff"))
+        light.setColor(Role.AlternateBase, G.QColor("#f5f5f5"))
+        light.setColor(Role.Text, G.QColor("#000000"))
+        light.setColor(Role.Button, G.QColor("#e1e1e1"))
+        light.setColor(Role.ButtonText, G.QColor("#000000"))
+        light.setColor(Role.Mid, G.QColor("#a0a0a0"))
+        light.setColor(Role.Midlight, G.QColor("#e3e3e3"))
+        try:
+            self.app.setPalette(light)
+            self.app.setStyleSheet(
+                "QWidget { background-color: #2b2b2b; color: #dcdcdc; }"
+                "QPushButton { background-color: #3c3c3c; border: 1px solid #555; }"
+                "QLabel { background: transparent; }"
+            )
+            dialog = W.QDialog()
+            content = self.sm.SigMakerContent(self.ui._plugin)
+            content.build(dialog)
+            self.assertTrue(content._theme.dark)
+            self.assertTrue(content._theme.mismatched)
+            self.assertEqual(self.app.palette().color(Role.Base).name(), "#ffffff")
+
+            content.show_rows(
+                "Xref signatures",
+                [
+                    (0x1000, "0x1000", "16 bytes", "48 8B 01"),
+                    (0x1020, "0x1020", "18 bytes", "48 8B 02"),
+                    (0x1040, "0x1040", "20 bytes", "48 8B 03"),
+                ],
+            )
+            dialog.resize(680, 420)
+            dialog.show()
+            self.app.processEvents()
+
+            # Check tree alternating rows stay dark instead of white.
+            tree = content._result_tree
+            tree_img = tree.viewport().grab().toImage()
+            for row in range(3):
+                rect = tree.visualItemRect(tree.topLevelItem(row))
+                bg = tree_img.pixelColor(tree.viewport().width() - 10, rect.center().y())
+                self.assertLess(bg.lightness(), 128, f"row {row} rendered {bg.name()}")
+
+            # Check corner QToolButtons and Generate split button stay dark.
+            for button in (
+                *content._tabs.cornerWidget().findChildren(W.QToolButton),
+                content._generate,
+            ):
+                sheet = button.styleSheet()
+                self.assertNotIn("palette(button)", sheet)
+                self.assertLess(G.QColor(content._theme.button).lightness(), 128)
+
+            # Switch to Project empty state and verify card background is dark.
+            content._tabs.setCurrentIndex(2)
+            self.app.processEvents()
+            panel = content._project_page.choices
+            self.assertNotIn("palette(base)", panel.styleSheet())
+            panel_img = panel.grab().toImage()
+            self.assertLess(panel_img.pixelColor(6, 6).lightness(), 128)
+            dialog.close()
+        finally:
+            self.app.setStyleSheet(orig_sheet)
+            self.app.setPalette(orig_palette)
+
+    def test_dark_palette_with_light_alternate_base_keeps_dark_rows(self):
+        W, G, _ = self.ui._qt
+        orig_palette = self.app.palette()
+        orig_sheet = self.app.styleSheet()
+        dark = G.QPalette(orig_palette)
+        Role = G.QPalette.ColorRole
+        dark.setColor(Role.Window, G.QColor("#363636"))
+        dark.setColor(Role.WindowText, G.QColor("#dddddd"))
+        dark.setColor(Role.Base, G.QColor("#2d2d2d"))
+        dark.setColor(Role.AlternateBase, G.QColor("#f5f5f5"))
+        dark.setColor(Role.Text, G.QColor("#dddddd"))
+        dark.setColor(Role.Button, G.QColor("#363636"))
+        dark.setColor(Role.ButtonText, G.QColor("#dddddd"))
+        try:
+            self.app.setStyleSheet("")
+            self.app.setPalette(dark)
+            dialog = W.QDialog()
+            content = self.sm.SigMakerContent(self.ui._plugin)
+            content.build(dialog)
+            self.assertTrue(content._theme.dark)
+            self.assertFalse(content._theme.mismatched)
+            self.assertTrue(content._theme.alt_mismatch)
+            self.assertIn("alternate-background-color:", content._result_tree.styleSheet())
+            self.assertLess(G.QColor(content._theme.alt_base).lightness(), 128)
+            dialog.close()
+        finally:
+            self.app.setStyleSheet(orig_sheet)
+            self.app.setPalette(orig_palette)
+
 
 class StandaloneQtTests(QtTests):
     standalone = True

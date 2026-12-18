@@ -33,7 +33,7 @@ from . import (
     defined_byte_count,
 )
 from ._editor import _SignatureEditor
-from ._project_ui import _ProjectPage
+from ._project_ui import _ProjectPage, _theme_colors
 
 
 # The standalone builder embeds the same PNG shipped in the package.
@@ -84,6 +84,7 @@ class SigMakerContent:
         W, G, C = self._qt
         self._user_role = int(C.Qt.ItemDataRole.UserRole)
         self._mono = _code_font(G)
+        self._theme = _theme_colors(container, self._qt)
         self._auto_search_ok = _database_span_bytes() <= _AUTO_SEARCH_MAX_DB_BYTES
         outer = W.QVBoxLayout(container)
         outer.setContentsMargins(10, 10, 10, 10)
@@ -94,12 +95,22 @@ class SigMakerContent:
             tools = W.QHBoxLayout(corner)
             tools.setContentsMargins(8, 0, 10, 8)
             tools.setSpacing(8)
+            tool_qss = (
+                f"QToolButton {{ background: {self._theme.button};"
+                f" color: {self._theme.button_text};"
+                f" border: 1px solid {self._theme.mid}; border-radius: 4px;"
+                " padding: 2px 8px; }"
+                f"QToolButton:hover, QToolButton:focus {{ border-color: {self._theme.highlight}; }}"
+                f"QToolButton:pressed {{ background: {self._theme.midlight}; }}"
+            )
             about = W.QToolButton()
             about.setText("About…")
+            about.setStyleSheet(tool_qss)
             about.clicked.connect(self._show_about)
             tools.addWidget(about)
             settings = W.QToolButton()
             settings.setText("Settings…")
+            settings.setStyleSheet(tool_qss)
             simd = "SIMD" if SIMD_SPEEDUP_AVAILABLE else "no SIMD"
             settings.setToolTip(f"SigMaker v{PLUGIN_VERSION} · {simd}")
             settings.clicked.connect(lambda: self._plugin._action_settings())
@@ -241,11 +252,17 @@ class SigMakerContent:
         return label
 
     @staticmethod
-    def _style_tree(tree):
+    def _style_tree(tree, theme=None):
         tree.setRootIsDecorated(False)
         tree.setAlternatingRowColors(True)
         tree.setUniformRowHeights(True)
-        tree.setStyleSheet("QTreeWidget::item { padding: 1px 4px; }")
+        if theme is not None and (theme.mismatched or theme.alt_mismatch):
+            tree.setStyleSheet(
+                f"QTreeWidget {{ alternate-background-color: {theme.alt_base}; }}"
+                "QTreeWidget::item { padding: 1px 4px; }"
+            )
+        else:
+            tree.setStyleSheet("QTreeWidget::item { padding: 1px 4px; }")
 
     def _tree(self, left, right):
         W, _, C = self._qt
@@ -261,7 +278,7 @@ class SigMakerContent:
                 super().keyPressEvent(event)
 
         tree = ResultTree()
-        self._style_tree(tree)
+        self._style_tree(tree, getattr(self, "_theme", None))
         tree.setHeaderLabels([left, right])
         tree.header().setSectionResizeMode(0, W.QHeaderView.ResizeMode.ResizeToContents)
         tree.itemActivated.connect(self._on_row_activated)
@@ -291,19 +308,20 @@ class SigMakerContent:
         self._generate.setPopupMode(W.QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         # Keep the menu inside the same frame even on macOS, where the
         # native split button draws a separate, baseline-aligned arrow.
-        self._generate.setStyleSheet("""
-            QToolButton {
-                background: palette(button); color: palette(button-text);
-                border: 1px solid palette(mid); border-radius: 4px;
+        theme = self._theme
+        self._generate.setStyleSheet(f"""
+            QToolButton {{
+                background: {theme.button}; color: {theme.button_text};
+                border: 1px solid {theme.mid}; border-radius: 4px;
                 padding: 2px 29px 2px 6px;
-            }
-            QToolButton:hover, QToolButton:focus { border-color: palette(highlight); }
-            QToolButton:pressed { background: palette(midlight); }
-            QToolButton::menu-arrow { width: 10px; height: 8px; }
-            QToolButton::menu-button {
+            }}
+            QToolButton:hover, QToolButton:focus {{ border-color: {theme.highlight}; }}
+            QToolButton:pressed {{ background: {theme.midlight}; }}
+            QToolButton::menu-arrow {{ width: 10px; height: 8px; }}
+            QToolButton::menu-button {{
                 subcontrol-origin: padding; subcontrol-position: right center;
-                width: 23px; border-left: 1px solid palette(mid);
-            }
+                width: 23px; border-left: 1px solid {theme.mid};
+            }}
         """)
         menu = W.QMenu(self._generate)
         self._generate.setMenu(menu)

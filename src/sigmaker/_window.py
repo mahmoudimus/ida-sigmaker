@@ -20,13 +20,20 @@ from . import (
     SigMakerPlugin,
     SigMakerSettings,
     SignatureSearcher,
+    SignatureType,
     UIServices,
     UserCanceledError,
+    WildcardPolicy,
     _AUTO_SEARCH_MAX_DB_BYTES,
+    _FORMAT_LABELS,
     _IDA_IS_IDAQ,
+    _MAX_CACHE_MIB,
     _SEARCH_DEBOUNCE_MS,
     _SEARCH_MIN_DEFINED_BYTES,
+    _SETTINGS_UNSET_MASK,
+    _Speedups,
     _database_span_bytes,
+    _edit_current_operand_policy,
     _func_name_suffix,
     _load_qt,
     _plain_tooltip,
@@ -905,3 +912,231 @@ class SigMakerSearchDialog(_FloatingDialog):
 
     _title = "SigMaker search"
     _search_only = True
+
+
+def _simd_status_text() -> tuple[str, str]:
+    """Return ``(summary, detail_tooltip)`` for the active SIMD speedups state."""
+    speedups = _Speedups.current()
+    if speedups.available:
+        return f"SigMaker v{PLUGIN_VERSION} · SIMD speedups enabled", ""
+    if speedups.diagnostic:
+        return (
+            f"SigMaker v{PLUGIN_VERSION} · SIMD speedups disabled (Python fallback)",
+            speedups.diagnostic,
+        )
+    return f"SigMaker v{PLUGIN_VERSION} · SIMD speedups unavailable (Python fallback)", ""
+
+
+class SettingsDialog:
+    """Modal Qt dialog for persistent SigMaker settings."""
+
+    _FORMAT_HINTS = {
+        SignatureType.IDA: "Example - E8 ? ? ? ? 45 33 F6",
+        SignatureType.x64Dbg: "Example - E8 ?? ?? ?? ?? 45 33 F6",
+        SignatureType.Mask: "C byte array plus x/? string mask",
+        SignatureType.BitMask: "C byte array plus bitmask",
+    }
+
+    def __init__(self, store, parent=None) -> None:
+        self._store = store
+        self._qt = _load_qt()
+        if self._qt is None:
+            raise RuntimeError("Qt is unavailable")
+        W, G, C = self._qt
+        self._pending = store.load()
+        self.dialog = dialog = W.QDialog(parent)
+        dialog.setObjectName("sigmakerSettings")
+        dialog.setWindowTitle("SigMaker Settings")
+        theme = _theme_colors(dialog, self._qt)
+        if theme.mismatched:
+            dialog.setStyleSheet(
+                f"QGroupBox {{ border: 1px solid {theme.mid}; border-radius: 4px;"
+                " margin-top: 8px; padding-top: 6px; }"
+                f"QGroupBox::title {{ subcontrol-origin: margin; left: 8px;"
+                f" color: {theme.text}; }}"
+                f"QSpinBox {{ background: {theme.base}; color: {theme.text};"
+                f" border: 1px solid {theme.mid}; border-radius: 3px; padding: 1px 4px; }}"
+            )
+        outer = W.QVBoxLayout(dialog)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(10)
+
+        def check(text: str, tip: str, value: bool):
+            box = W.QCheckBox(text)
+            box.setToolTip(tip)
+            box.setChecked(value)
+            return box
+
+        def spin(value: int, minimum: int, tip: str):
+            box = W.QSpinBox()
+            box.setRange(minimum, _MAX_CACHE_MIB)
+            box.setValue(value)
+            box.setToolTip(tip)
+            return box
+
+        quality = W.QGroupBox("Signature quality")
+        ql = W.QVBoxLayout(quality)
+        ql.setSpacing(5)
+        self.wildcard_operands = check(
+            "Wildcard operands",
+            "Enable wildcarding for operands to improve signature stability",
+            self._pending.wildcard_operands,
+        )
+        self.wildcard_optimized = check(
+            "Wildcard combined instructions",
+            "Wildcard the whole instruction when the operand is encoded into the operator",
+            self._pending.wildcard_optimized,
+        )
+        self.operand_types = W.QPushButton("Operand types…")
+        self.operand_types.setAutoDefault(False)
+        self.operand_types.clicked.connect(self._on_operand_types)
+        ql.addWidget(self.wildcard_operands)
+        ql.addWidget(self.wildcard_optimized)
+        btn_row = W.QHBoxLayout()
+        btn_row.addWidget(self.operand_types)
+        btn_row.addStretch(1)
+        ql.addLayout(btn_row)
+        outer.addWidget(quality)
+
+        scope = W.QGroupBox("Scope")
+        sl = W.QVBoxLayout(scope)
+        sl.setSpacing(5)
+        self.continue_outside = check(
+            "Continue past function end",
+            "Don't stop signature generation when reaching the end of the function",
+            self._pending.continue_outside_of_function,
+        )
+        self.scope_segment = check(
+            "Limit to containing segment",
+            "Scope uniqueness and search to the segment containing the anchor",
+            self._pending.scope_to_segment,
+        )
+        sl.addWidget(self.continue_outside)
+        sl.addWidget(self.scope_segment)
+        outer.addWidget(scope)
+
+        fmt_box = W.QGroupBox("Preferred output format")
+        fl = W.QVBoxLayout(fmt_box)
+        fl.setSpacing(4)
+        self._format_group = W.QButtonGroup(dialog)
+        self.format_buttons = {}
+        for index, fmt in enumerate(SignatureType):
+            radio = W.QRadioButton(_FORMAT_LABELS[fmt])
+            radio.setToolTip(self._FORMAT_HINTS[fmt])
+            radio.setChecked(fmt == self._pending.preferred_format)
+            self._format_group.addButton(radio, index)
+            fl.addWidget(radio)
+            self.format_buttons[fmt] = radio
+        outer.addWidget(fmt_box)
+
+        limits = W.QGroupBox("Limits and prompts")
+        ll = W.QVBoxLayout(limits)
+        ll.setSpacing(6)
+        form = W.QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(5)
+        self.print_top_x = spin(
+            self._pending.print_top_x,
+            0,
+            "Print top X shortest signatures when generating xref signatures",
+        )
+        self.max_single = spin(
+            self._pending.max_single_signature_length,
+            0,
+            "Stop after reaching X bytes when generating a single signature",
+        )
+        self.max_xref = spin(
+            self._pending.max_xref_signature_length,
+            0,
+            "Stop after reaching X bytes when generating xref signatures",
+        )
+        self.prompt_interval = spin(
+            self._pending.prompt_interval,
+            -1,
+            "Seconds before the first 'Continue?' prompt fires; -1 disables it",
+        )
+        self.project_cache = spin(
+            self._pending.project_cache_mib,
+            0,
+            "Keep complete snapshots up to this size in memory. Larger databases use live reads.",
+        )
+        form.addRow("Top X xref signatures:", self.print_top_x)
+        form.addRow("Max single signature length:", self.max_single)
+        form.addRow("Max xref signature length:", self.max_xref)
+        form.addRow("Prompt interval (seconds):", self.prompt_interval)
+        form.addRow("Project cache (MiB, 0 = off):", self.project_cache)
+        ll.addLayout(form)
+        self.enable_prompt = check(
+            "Enable continue prompt",
+            "Show periodic 'Continue?' prompts while generating",
+            self._pending.enable_continue_prompt,
+        )
+        self.output_partial = check(
+            "Output partial signature on cancel",
+            "When canceling a unique-signature search, output the partial signature with match count",
+            self._pending.output_partial_on_cancel,
+        )
+        ll.addWidget(self.enable_prompt)
+        ll.addWidget(self.output_partial)
+        outer.addWidget(limits)
+
+        summary, detail = _simd_status_text()
+        self.status_label = W.QLabel(summary)
+        self.status_label.setTextFormat(C.Qt.TextFormat.PlainText)
+        self.status_label.setTextInteractionFlags(
+            C.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        if detail:
+            self.status_label.setToolTip(_plain_tooltip(detail))
+        outer.addWidget(self.status_label)
+
+        buttons = W.QDialogButtonBox(
+            W.QDialogButtonBox.StandardButton.Ok
+            | W.QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        outer.addWidget(buttons)
+
+    def _on_operand_types(self) -> None:
+        initial = self._pending.operand_policy()
+        policy = _edit_current_operand_policy(initial)
+        if policy is not initial:
+            self._pending = self._pending.with_policy(policy)
+
+    def save(self) -> None:
+        fmt_index = self._format_group.checkedId()
+        fmt = SignatureType.at(fmt_index) if fmt_index >= 0 else self._pending.preferred_format
+        self._store.save(
+            dataclasses.replace(
+                self._pending,
+                wildcard_operands=self.wildcard_operands.isChecked(),
+                wildcard_optimized=self.wildcard_optimized.isChecked(),
+                continue_outside_of_function=self.continue_outside.isChecked(),
+                scope_to_segment=self.scope_segment.isChecked(),
+                enable_continue_prompt=self.enable_prompt.isChecked(),
+                output_partial_on_cancel=self.output_partial.isChecked(),
+                preferred_format=fmt,
+                print_top_x=int(self.print_top_x.value()),
+                max_single_signature_length=int(self.max_single.value()),
+                max_xref_signature_length=int(self.max_xref.value()),
+                prompt_interval=int(self.prompt_interval.value()),
+                project_cache_mib=int(self.project_cache.value()),
+            )
+        )
+        if self._pending.wildcard_policy_mask != _SETTINGS_UNSET_MASK:
+            WildcardPolicy.set_current(self._pending.operand_policy())
+
+    @classmethod
+    def edit(cls, store, parent=None) -> bool:
+        if _load_qt() is None:
+            return False
+        instance = cls(store, parent=parent)
+        dialog = instance.dialog
+        exec_fn = dialog.exec if hasattr(dialog, "exec") else dialog.exec_
+        accepted = exec_fn() == int(instance._qt[0].QDialog.DialogCode.Accepted)
+        if accepted:
+            instance.save()
+        dialog.setParent(None)
+        dialog.deleteLater()
+        return accepted

@@ -9613,11 +9613,11 @@ class TestPluginWindow(CoveredUnitTest):
         plugin = sigmaker.SigMakerPlugin()
         plugin._settings_store = sigmaker.InMemorySettingsStore()
 
-        def edit(store):
+        def edit(store, parent=None):
             store.save(dataclasses.replace(store.load(), scope_to_segment=True))
             return True
 
-        with patch.object(sigmaker.SettingsForm, "edit", side_effect=edit), patch.object(
+        with patch.object(sigmaker.SettingsDialog, "edit", side_effect=edit), patch.object(
             sigmaker.SigMakerDialog, "shown"
         ) as main, patch.object(sigmaker.SigMakerSearchDialog, "shown") as search:
             plugin._action_settings()
@@ -9715,77 +9715,6 @@ class TestOperandSettings(CoveredUnitTest):
             self.assertEqual(restored.operand_policy(), policy)
             self.assertEqual(restored.to_config().wildcard_struct_offsets, offsets)
             self.assertEqual(restored.to_config().wildcard_register_fields, registers)
-
-    def test_settings_form_shows_simd_status(self):
-        captured: list[str] = []
-
-        class Capturer:
-            def __init__(self, form_text, _controls):
-                captured.append(form_text)
-
-        class CapturingSettingsForm(sigmaker.SettingsForm, Capturer):
-            pass
-
-        store = sigmaker.InMemorySettingsStore()
-        with patch.object(sigmaker.idaapi, "Form", MagicMock()):
-            with _with_test_speedups():
-                CapturingSettingsForm(store)
-            with _without_speedups():
-                CapturingSettingsForm(store)
-            with sigmaker._Speedups.use(sigmaker._Speedups(diagnostic="stale wheel")):
-                CapturingSettingsForm(store)
-
-        self.assertIn("SIMD speedups enabled", captured[0])
-        self.assertIn("SIMD speedups unavailable", captured[1])
-        self.assertIn("SIMD speedups disabled", captured[2])
-        self.assertIn(sigmaker.PLUGIN_VERSION, captured[0])
-
-    def test_parent_accepts_or_discards_child_edits(self):
-        original = sigmaker.WildcardPolicy(frozenset({1}))
-        edited = sigmaker.WildcardPolicy(frozenset({3}), True, True)
-
-        class Parent(sigmaker.SettingsForm):
-            def __init__(self, store):
-                self._pending_settings = store.load()
-                for name in (
-                    "cQualityGroup", "cScopeGroup", "cPromptGroup", "rPreferredFormat",
-                    "nPrintTopX", "nMaxSingle", "nMaxXref", "nPromptInterval",
-                    "nProjectCacheMiB",
-                ):
-                    setattr(self, name, MagicMock())
-
-            def Compile(self):
-                pass
-
-            def Free(self):
-                pass
-
-            def Execute(self):
-                assert self.nProjectCacheMiB.value == 128
-                self.nProjectCacheMiB.value = 512
-                self._on_operand_types()
-                return accepted
-
-        def accept_child():
-            sigmaker.WildcardPolicy.set_current(edited)
-            return 1
-
-        for accepted in (0, 1):
-            store = sigmaker.InMemorySettingsStore()
-            before = store.load()
-            with sigmaker.WildcardPolicy.use(original), patch.object(
-                sigmaker, "ConfigureOperandWildcardBitmaskForm"
-            ) as child:
-                child.return_value.Execute.side_effect = accept_child
-                self.assertEqual(Parent.edit(store), bool(accepted))
-                self.assertEqual(
-                    store.load(),
-                    dataclasses.replace(before.with_policy(edited), project_cache_mib=512)
-                    if accepted else before,
-                )
-                self.assertEqual(
-                    sigmaker.WildcardPolicy.current(), edited if accepted else original
-                )
 
     def test_cancel_discards_operand_edits(self):
         original = sigmaker.WildcardPolicy(frozenset({1}))

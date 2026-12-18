@@ -815,6 +815,95 @@ class QtTests(unittest.TestCase):
             self.app.setStyleSheet(orig_sheet)
             self.app.setPalette(orig_palette)
 
+    def test_settings_dialog_persists_on_ok_and_discards_on_cancel(self):
+        sm = self.sm
+        W = self.ui._qt[0]
+        original = sm.WildcardPolicy(frozenset({1}))
+        edited = sm.WildcardPolicy(frozenset({3}), True, True)
+
+        def accept_child():
+            sm.WildcardPolicy.set_current(edited)
+            return 1
+
+        for accepted in (False, True):
+            store = sm.InMemorySettingsStore()
+            before = store.load()
+            with sm.WildcardPolicy.use(original), patch.object(
+                sm, "ConfigureOperandWildcardBitmaskForm"
+            ) as child:
+                child.return_value.Execute.side_effect = accept_child
+                instance = sm.SettingsDialog(store, parent=self.dialog)
+                instance.scope_segment.setChecked(True)
+                instance.project_cache.setValue(512)
+                instance.format_buttons[sm.SignatureType.x64Dbg].setChecked(True)
+                instance.operand_types.click()
+                if accepted:
+                    instance.save()
+                self.assertEqual(
+                    store.load().project_cache_mib, 512 if accepted else before.project_cache_mib
+                )
+                self.assertEqual(
+                    store.load().scope_to_segment, True if accepted else before.scope_to_segment
+                )
+                self.assertEqual(
+                    store.load().preferred_format,
+                    sm.SignatureType.x64Dbg if accepted else before.preferred_format,
+                )
+                if accepted:
+                    self.assertEqual(store.load().operand_policy(), edited)
+                    self.assertEqual(sm.WildcardPolicy.current(), edited)
+                else:
+                    self.assertEqual(store.load(), before)
+                    self.assertEqual(sm.WildcardPolicy.current(), original)
+
+        # Verify edit() uses dialog buttons cleanly for both Cancel and OK.
+        store = sm.InMemorySettingsStore()
+        with patch.object(W.QDialog, "exec", return_value=int(W.QDialog.DialogCode.Accepted)):
+            self.assertTrue(sm.SettingsDialog.edit(store, parent=self.dialog))
+        with patch.object(W.QDialog, "exec", return_value=int(W.QDialog.DialogCode.Rejected)):
+            self.assertFalse(sm.SettingsDialog.edit(store, parent=self.dialog))
+
+    def test_settings_dialog_shows_simd_status_and_handles_qss_dark_theme(self):
+        sm = self.sm
+        W, G, _ = self.ui._qt
+        store = sm.InMemorySettingsStore()
+        states = (
+            (sm._Speedups(module=object()), "SIMD speedups enabled"),
+            (sm._Speedups(), "SIMD speedups unavailable"),
+            (sm._Speedups(diagnostic="stale wheel"), "SIMD speedups disabled"),
+        )
+        for state, expected in states:
+            with sm._Speedups.use(state):
+                instance = sm.SettingsDialog(store, parent=self.dialog)
+                self.assertIn(sm.PLUGIN_VERSION, instance.status_label.text())
+                self.assertIn(expected, instance.status_label.text())
+                if state.diagnostic:
+                    self.assertIn(state.diagnostic, instance.status_label.toolTip())
+
+        orig_palette = self.app.palette()
+        orig_sheet = self.app.styleSheet()
+        light = G.QPalette(orig_palette)
+        Role = G.QPalette.ColorRole
+        light.setColor(Role.Window, G.QColor("#f0f0f0"))
+        light.setColor(Role.WindowText, G.QColor("#000000"))
+        light.setColor(Role.Base, G.QColor("#ffffff"))
+        light.setColor(Role.Button, G.QColor("#e1e1e1"))
+        light.setColor(Role.ButtonText, G.QColor("#000000"))
+        try:
+            self.app.setPalette(light)
+            self.app.setStyleSheet("QWidget { background-color: #2b2b2b; color: #dcdcdc; }")
+            instance = sm.SettingsDialog(store, parent=self.dialog)
+            instance.dialog.show()
+            self.app.processEvents()
+            img = instance.dialog.grab().toImage()
+            self.assertLess(img.pixelColor(10, 10).lightness(), 128)
+            self.assertIn("QSpinBox", instance.dialog.styleSheet())
+            instance.dialog.close()
+            self.app.processEvents()
+        finally:
+            self.app.setStyleSheet(orig_sheet)
+            self.app.setPalette(orig_palette)
+
 
 class StandaloneQtTests(QtTests):
     standalone = True

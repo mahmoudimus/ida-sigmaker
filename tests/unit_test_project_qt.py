@@ -497,12 +497,12 @@ class ProjectTests(unittest.TestCase):
     def change_cache_limit(self, limit):
         sm = self.sm
 
-        def edit(store):
+        def edit(store, parent=None):
             store.save(sm.SigMakerSettings(project_cache_mib=limit))
             return True
 
-        with patch.object(sm, "SettingsForm", SimpleNamespace(edit=edit)), patch.object(
-            sm.SigMakerDialog, "shown", return_value=SimpleNamespace(_content=self.ui)
+        with patch.object(sm, "SettingsDialog", SimpleNamespace(edit=edit)), patch.object(
+            sm.SigMakerDialog, "shown", return_value=SimpleNamespace(_content=self.ui, _dialog=None)
         ):
             sm.SigMakerPlugin._action_settings(self.ui._plugin)
 

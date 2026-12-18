@@ -7378,142 +7378,9 @@ def _edit_operand_policy(form_factory, initial: WildcardPolicy) -> WildcardPolic
             form.Free()
 
 
-class SettingsForm(idaapi.Form):
-    """Persistent SigMaker settings: quality, scope, output, limits."""
-
-    def __init__(self, store: "SettingsStore") -> None:
-        F = idaapi.Form
-        self._pending_settings = store.load()
-        format_controls = {
-            SignatureType.IDA: ("rIDASig", "Example - E8 ? ? ? ? 45 33 F6"),
-            SignatureType.x64Dbg: ("rx64DbgSig", "Example - E8 ?? ?? ?? ?? 45 33 F6"),
-            SignatureType.Mask: ("rByteArrayMaskSig", "C byte array plus x/? string mask"),
-            SignatureType.BitMask: ("rRawBytesBitmaskSig", "C byte array plus bitmask"),
-        }
-        # IDA returns the radio index in declaration order (SignatureType.at).
-        names, choices = [], []
-        for fmt in SignatureType:
-            name, hint = format_controls[fmt]
-            names.append(name)
-            choices.append(f"<#{hint}#{_FORMAT_LABELS[fmt]}:{{{name}}}>")
-        speedups = _Speedups.current()
-        if speedups.available:
-            simd_line = f"SigMaker v{PLUGIN_VERSION} - SIMD speedups enabled"
-        elif speedups.diagnostic:
-            simd_line = (
-                f"SigMaker v{PLUGIN_VERSION} - SIMD speedups disabled "
-                "(Python fallback; see Output window)"
-            )
-        else:
-            simd_line = (
-                f"SigMaker v{PLUGIN_VERSION} - SIMD speedups unavailable "
-                "(Python fallback)"
-            )
-        form_text = """BUTTON YES* OK
-BUTTON CANCEL Cancel
-SigMaker Settings
-{FormChangeCb}
-Signature quality:
-<#Enable wildcarding for operands to improve signature stability#Wildcard operands:{cWildcardOperands}>
-<#Wildcard the whole instruction when the operand is encoded into the operator#Wildcard combined instructions:{cWildcardOptimized}>{cQualityGroup}>
-<Operand types...:{bOperandTypes}>
-
-Scope:
-<#Don't stop signature generation when reaching the end of the function#Continue past function end:{cContinueOutside}>
-<#Scope uniqueness and search to the segment containing the anchor#Limit to containing segment:{cScopeSegment}>{cScopeGroup}>
-
-Preferred output format (all formats are always printed; this one goes to the clipboard):
-%s{rPreferredFormat}>
-
-Limits and prompts:
-<#Print top X shortest signatures when generating xref signatures#Top X xref signatures:{nPrintTopX}>
-<#Stop after reaching X bytes when generating a single signature#Max single signature length:{nMaxSingle}>
-<#Stop after reaching X bytes when generating xref signatures#Max xref signature length:{nMaxXref}>
-<#Seconds before the first 'Continue?' prompt fires; -1 disables it#Prompt interval (seconds):{nPromptInterval}>
-<#Keep complete snapshots up to this size in memory. Larger databases use live reads.#Project cache (MiB, 0 = off):{nProjectCacheMiB}>
-<#Show periodic 'Continue?' prompts while generating#Enable continue prompt:{cEnablePrompt}>
-<#When canceling a unique-signature search, output the partial signature with match count#Output partial signature on cancel:{cOutputPartial}>{cPromptGroup}>
-
-%s
-""" % ("\n".join(choices), simd_line)
-        self.controls = {
-            "FormChangeCb": F.FormChangeCb(self.OnFormChange),
-            "cQualityGroup": F.ChkGroupControl(
-                ("cWildcardOperands", "cWildcardOptimized")
-            ),
-            "cScopeGroup": F.ChkGroupControl(("cContinueOutside", "cScopeSegment")),
-            "cPromptGroup": F.ChkGroupControl(("cEnablePrompt", "cOutputPartial")),
-            "rPreferredFormat": F.RadGroupControl(tuple(names)),
-            "nPrintTopX": F.NumericInput(tp=F.FT_DEC),
-            "nMaxSingle": F.NumericInput(tp=F.FT_DEC),
-            "nMaxXref": F.NumericInput(tp=F.FT_DEC),
-            "nPromptInterval": F.NumericInput(tp=F.FT_DEC),
-            "nProjectCacheMiB": F.NumericInput(tp=F.FT_DEC),
-            "bOperandTypes": F.ButtonInput(self._on_operand_types),
-        }
-        super().__init__(form_text, self.controls)
-
-    def OnFormChange(self, fid: int) -> int:
-        return 1
-
-    def _on_operand_types(self, code: int = 0) -> None:
-        initial = self._pending_settings.operand_policy()
-        policy = _edit_operand_policy(ConfigureOperandWildcardBitmaskForm, initial)
-        if policy is not initial:
-            self._pending_settings = self._pending_settings.with_policy(policy)
-
-    @classmethod
-    def edit(cls, store: "SettingsStore") -> bool:
-        """Open the dialog seeded from the store; persist on OK."""
-        form = cls(store)
-        settings = form._pending_settings
-        form.Compile()
-        form.cQualityGroup.value = (1 if settings.wildcard_operands else 0) | (
-            2 if settings.wildcard_optimized else 0
-        )
-        form.cScopeGroup.value = (
-            1 if settings.continue_outside_of_function else 0
-        ) | (2 if settings.scope_to_segment else 0)
-        form.cPromptGroup.value = (1 if settings.enable_continue_prompt else 0) | (
-            2 if settings.output_partial_on_cancel else 0
-        )
-        form.rPreferredFormat.value = list(SignatureType).index(
-            settings.preferred_format
-        )
-        form.nPrintTopX.value = settings.print_top_x
-        form.nMaxSingle.value = settings.max_single_signature_length
-        form.nMaxXref.value = settings.max_xref_signature_length
-        form.nPromptInterval.value = settings.prompt_interval
-        form.nProjectCacheMiB.value = settings.project_cache_mib
-
-        ok = form.Execute()
-        while ok == 1 and not 0 <= form.nProjectCacheMiB.value <= _MAX_CACHE_MIB:
-            idaapi.warning(f"Enter a Project cache size from 0 to {_MAX_CACHE_MIB} MiB.")
-            ok = form.Execute()
-        if ok == 1:
-            store.save(
-                dataclasses.replace(
-                    form._pending_settings,
-                    wildcard_operands=bool(form.cQualityGroup.value & 1),
-                    wildcard_optimized=bool(form.cQualityGroup.value & 2),
-                    continue_outside_of_function=bool(form.cScopeGroup.value & 1),
-                    scope_to_segment=bool(form.cScopeGroup.value & 2),
-                    enable_continue_prompt=bool(form.cPromptGroup.value & 1),
-                    output_partial_on_cancel=bool(form.cPromptGroup.value & 2),
-                    preferred_format=SignatureType.at(
-                        int(form.rPreferredFormat.value)
-                    ),
-                    print_top_x=int(form.nPrintTopX.value),
-                    max_single_signature_length=int(form.nMaxSingle.value),
-                    max_xref_signature_length=int(form.nMaxXref.value),
-                    prompt_interval=int(form.nPromptInterval.value),
-                    project_cache_mib=int(form.nProjectCacheMiB.value),
-                )
-            )
-            if form._pending_settings.wildcard_policy_mask != _SETTINGS_UNSET_MASK:
-                WildcardPolicy.set_current(form._pending_settings.operand_policy())
-        form.Free()
-        return ok == 1
+def _edit_current_operand_policy(initial: WildcardPolicy) -> WildcardPolicy:
+    """Open the operand wildcard dialog using the active module's form class."""
+    return _edit_operand_policy(ConfigureOperandWildcardBitmaskForm, initial)
 
 
 class _ActionHandler(idaapi.action_handler_t):
@@ -7841,10 +7708,11 @@ class SigMakerPlugin(idaapi.plugin_t):
 
     def _action_settings(self, ctx=None) -> None:
         previous_scope = self._settings_store.load().scope_to_segment
-        if not SettingsForm.edit(self._settings_store):
+        main = SigMakerDialog.shown()
+        parent = main._dialog if main is not None else None
+        if not SettingsDialog.edit(self._settings_store, parent=parent):
             return
         settings = self._settings_store.load()
-        main = SigMakerDialog.shown()
         if main is not None:
             main._content._project_page.cache.set_limit(settings.project_cache_mib)
         scope = settings.scope_to_segment
@@ -8384,7 +8252,12 @@ class SigMakerPlugin(idaapi.plugin_t):
 # Keep plugin and embedder imports stable across the UI modules.
 from ._project_ui import _ProjectCache, _ProjectPage, _ProjectRead, _project_worker_types
 from ._editor import _SignatureEditor
-from ._window import SigMakerContent, SigMakerDialog, SigMakerSearchDialog
+from ._window import (
+    SettingsDialog,
+    SigMakerContent,
+    SigMakerDialog,
+    SigMakerSearchDialog,
+)
 
 
 def PLUGIN_ENTRY() -> SigMakerPlugin:

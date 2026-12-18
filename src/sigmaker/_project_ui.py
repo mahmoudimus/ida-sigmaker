@@ -403,8 +403,8 @@ class _ProjectPage:
         layout.addWidget(self.tree, 1)
         self.card = panel()
         detail = W.QVBoxLayout(self.card)
-        detail.setContentsMargins(8, 4, 8, 4)
-        detail.setSpacing(3)
+        detail.setContentsMargins(8, 3, 8, 3)
+        detail.setSpacing(2)
         self.summary = host._label("")
         self.summary.setFont(host._mono)
         self.summary.setWordWrap(False)
@@ -754,7 +754,10 @@ class _ProjectPage:
         names = (0, 3 if self.reviewing else 2)
         for col in range(4):
             self.tree.resizeColumnToContents(col)
-        available = self.tree.viewport().width() - 16  # allow for the scrollbar
+        # Rows may not have triggered the vertical scrollbar yet. Reserve its
+        # native width once, even when replacing an already scrollable table.
+        scrollbar_width = self.tree.verticalScrollBar().sizeHint().width()
+        available = self.tree.maximumViewportSize().width() - scrollbar_width
         available -= sum(self.tree.columnWidth(i) for i in range(4) if i not in names)
         decision = min(160, max(100, self.tree.sizeHintForColumn(4)))
         self.tree.setColumnWidth(4, decision)

@@ -203,6 +203,37 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(page.tree.horizontalScrollBar().maximum(), 0)
         self.assertGreaterEqual(page.tree.columnWidth(4), 100)
 
+    def test_project_fits_wide_scrollbar(self):
+        page = self.page
+        self.dialog.resize(790, 450)
+        self.resolve()
+        tree = page.tree
+        tree.verticalScrollBar().setStyleSheet("QScrollBar:vertical { width: 24px; }")
+        items = [page.make_item(page.rows[0], False) for _ in range(36)]
+        for item in items:
+            item.setText(0, "LongSymbol" * 8)
+            item.setText(2, "ExistingSymbol" * 8)
+        page.render_rows(items)
+        self.app.processEvents()
+        self.dialog.grab()
+        self.assertGreater(tree.verticalScrollBar().width(), 16)
+        self.assertTrue(tree.verticalScrollBar().isVisible())
+        self.assertEqual(tree.horizontalScrollBar().maximum(), 0)
+        self.assertGreaterEqual(tree.columnWidth(4), 100)
+        tree.setColumnWidth(0, tree.viewport().width())
+        self.wait_until(tree.horizontalScrollBar().isVisible)
+
+    def test_compact_review_details(self):
+        page = self.page
+        self.dialog.resize(790, 450)
+        self.function_review()
+        page.explanation.setText("No rename · Already named.")
+        self.dialog.grab()
+        lines = page.summary.height() + page.explanation.height()
+        self.assertLessEqual(page.card.height() - lines, 10)
+        self.assertGreaterEqual(page.summary.height(), page.summary.fontMetrics().height())
+        self.assertGreaterEqual(page.explanation.height(), page.explanation.fontMetrics().height())
+
     def test_review_row_padding_and_detail_card(self):
         page = self.page
         self.dialog.resize(720, 440)

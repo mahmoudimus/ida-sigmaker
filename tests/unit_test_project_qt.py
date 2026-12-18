@@ -292,6 +292,17 @@ class ProjectTests(unittest.TestCase):
         self.finish()
         self.assertIn("Apply", page.note.text())
 
+    def test_literal_tooltip_during_import_preview(self):
+        name = "Box<b>item</b> & value"
+        project = self.sm._SignatureProject("Test", name, "x64", self.project.entries)
+        with patch.object(self.sm.idaapi, "get_name", return_value=name):
+            self.page.preview(project)
+            self.finish()
+        self.assertIsNone(self.page.project)
+        self.assertIs(self.page.incoming, project)
+        for text in (self.page.title.toolTip(), self.page.tree.topLevelItem(0).toolTip(2)):
+            self.assertIn("Box&lt;b&gt;item&lt;/b&gt; &amp; value", text)
+
     def test_name_help_tracks_selection_and_never_interprets_markup(self):
         W, G, C = self.ui._qt
         page, api = self.page, self.sm.idaapi

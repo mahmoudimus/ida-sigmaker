@@ -229,6 +229,18 @@ class QtTests(unittest.TestCase):
         settings.click()
         self.ui._plugin._action_settings.assert_called_once_with()
 
+    def test_literal_tooltip_for_symbol_names(self):
+        name = "Box<b>bar</b> & baz"
+        with patch.object(self.sm.idaapi, "get_func_name", return_value=name):
+            self.ui._describe_address(0x1000)
+        tree = self.ui._search_tree
+        self.ui._add_row(tree, 0x1000, "0x1000", name, None)
+        for text in (self.ui._source.toolTip(), tree.topLevelItem(0).toolTip(1)):
+            label = self.ui._qt[0].QLabel(text)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            label.setSelection(0, 6)
+            self.assertEqual(label.selectedText(), name[:6])
+
     def test_editor_scope_tracks_original_segment_until_query_changes(self):
         sm, ui = self.sm, self.ui
         sm.idaapi.get_screen_ea.return_value = 0x5000

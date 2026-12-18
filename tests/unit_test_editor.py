@@ -67,6 +67,17 @@ class EditorTests(unittest.TestCase):
         e.widget.show()
         self.app.processEvents()
 
+    def test_literal_tooltip_and_hover_hint(self):
+        editor = self.editor
+        editor.groups[0].operands = ("Box<b>item</b> & value",)
+        editor._build()
+        cell = editor.cells[0]
+        expected = "+00   00   ·   mov Box<b>item</b> & value"
+        self.assertEqual(editor.hint.textFormat(), C.Qt.TextFormat.PlainText)
+        self.app.sendEvent(cell, C.QEvent(C.QEvent.Type.Enter))
+        self.assertEqual(editor.hint.text(), expected)
+        self.assertIn("&lt;b&gt;item&lt;/b&gt; &amp; value", cell.toolTip())
+
     def test_grouped_controls_and_instruction_rules(self):
         e = self.editor
         e.widget.resize(720, 440)

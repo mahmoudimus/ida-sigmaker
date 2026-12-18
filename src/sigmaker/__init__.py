@@ -6899,6 +6899,15 @@ def _database_span_bytes() -> int:
     return total
 
 
+def _plain_tooltip(text):
+    # Qt detects rich text automatically, including markup in names or operands.
+    if "<" in text:
+        import html
+
+        return f"<qt>{html.escape(text)}</qt>"
+    return text
+
+
 def _load_qt():
     """Return (QtWidgets, QtGui, QtCore) for this IDA's Qt binding, or None."""
     try:

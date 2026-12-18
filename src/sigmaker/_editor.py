@@ -18,6 +18,7 @@ from . import (
     _ignore_progress_message,
     _instruction_groups,
     _null_progress,
+    _plain_tooltip,
 )
 
 
@@ -102,6 +103,7 @@ class _SignatureEditor:
         layout.addWidget(self._pager)
         tools = row()
         self.hint = W.QLabel()
+        self.hint.setTextFormat(C.Qt.TextFormat.PlainText)
         self.hint.setSizePolicy(
             W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred
         )
@@ -387,7 +389,7 @@ class _SignatureEditor:
 
         class Byte(W.QPushButton):
             def enterEvent(self, event):
-                editor.hint.setText(self.toolTip())
+                editor.hint.setText(self.hover_text)
                 super().enterEvent(event)
 
             def leaveEvent(self, event):
@@ -415,9 +417,10 @@ class _SignatureEditor:
                 cell.setCheckable(True)
                 cell.setObjectName("byte")
                 cell.setFont(self._mono)
-                cell.setToolTip(
+                cell.hover_text = (
                     f"+{i:02X}   {self._raw[i]:02X}   ·   {group.mnemonic} {', '.join(group.operands)}"
                 )
+                cell.setToolTip(_plain_tooltip(cell.hover_text))
                 cell.clicked.connect(lambda _=False, i=i: self._click(i))
                 width = max(28, cell.fontMetrics().horizontalAdvance("00") + 12)
                 height = max(26 if detailed else 28, cell.fontMetrics().height() + 6)

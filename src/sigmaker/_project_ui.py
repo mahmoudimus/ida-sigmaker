@@ -19,6 +19,7 @@ from . import (
     _import_idb_project,
     _load_idb_project,
     _load_json_project,
+    _plain_tooltip,
     _project_context,
     _project_idb_path,
     _project_python,
@@ -29,15 +30,6 @@ from . import (
     _save_json_project,
     _valid_project_name,
 )
-
-
-def _project_tooltip(text):
-    # Qt detects rich text automatically, including HTML in imported names.
-    if "<" in text:
-        import html
-
-        return f"<qt>{html.escape(text)}</qt>"
-    return text
 
 
 def _project_worker_types(C):
@@ -703,7 +695,7 @@ class _ProjectPage:
             )
         source = self.key[1]
         title, message = self.heading(current)
-        self.title.setToolTip(_project_tooltip(f"{current.source} → {source}" if current else source))
+        self.title.setToolTip(_plain_tooltip(f"{current.source} → {source}" if current else source))
         self.title.setText(title)
         self.note.setText(message)
         self.intro.setVisible(empty)
@@ -798,7 +790,7 @@ class _ProjectPage:
         for col in range(4 if review else 3):
             item.setFont(col, self.host._mono)
         for col, text in enumerate(fields):
-            item.setToolTip(col, _project_tooltip(text))
+            item.setToolTip(col, _plain_tooltip(text))
         if review:
             if row.eligible(False):
                 # Changing destination invalidates every prior approval.
@@ -826,7 +818,7 @@ class _ProjectPage:
         if self.reviewing and index >= 0:
             summary = f"{item.text(0)}  ·  {item.text(1)} → {item.text(2)}"
             self.summary.setText(summary)
-            self.summary.setToolTip(_project_tooltip(summary))
+            self.summary.setToolTip(_plain_tooltip(summary))
             self.explanation.setText(self.describe(self.rows[index]))
         else:
             self.summary.clear()
@@ -1156,7 +1148,7 @@ class _ProjectPage:
             else:
                 item.setFlags(item.flags() & ~flag)
                 item.setData(0, C.Qt.ItemDataRole.CheckStateRole, None)
-            item.setToolTip(4, _project_tooltip(item.text(4)))
+            item.setToolTip(4, _plain_tooltip(item.text(4)))
         self.tree.blockSignals(False)
         self.count()
 

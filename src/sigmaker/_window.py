@@ -28,6 +28,7 @@ from . import (
     _database_span_bytes,
     _func_name_suffix,
     _load_qt,
+    _plain_tooltip,
     defined_byte_count,
 )
 from ._editor import _SignatureEditor
@@ -412,7 +413,7 @@ class SigMakerContent:
         # A shared tail may belong to several functions. Keep the original name.
         owner = int(self._chunks[0].address) if self._chunks else ea
         name = _func_name_suffix(owner).strip()[1:-1]
-        self._source.setToolTip(name)
+        self._source.setToolTip(_plain_tooltip(name))
         short = self._source.fontMetrics().elidedText(
             name, self._qt[2].Qt.TextElideMode.ElideRight, 135
         )
@@ -638,7 +639,7 @@ class SigMakerContent:
             payload["copy"] = copy_text
         if copy_text is not None or tree is self._search_tree:
             item.setFont(1, self._mono)
-        item.setToolTip(1, copy_text or str(right))
+        item.setToolTip(1, _plain_tooltip(copy_text or str(right)))
         item.setData(0, self._user_role, payload)
         tree.addTopLevelItem(item)
 

@@ -68,6 +68,31 @@ class SigMakerContent:
         search = container
         if not self._search_only:
             self._tabs = W.QTabWidget()
+            corner = W.QWidget()
+            tools = W.QHBoxLayout(corner)
+            tools.setContentsMargins(8, 0, 10, 8)
+            tools.setSpacing(8)
+            about = W.QToolButton()
+            about.setText("About…")
+            about.clicked.connect(self._show_about)
+            tools.addWidget(about)
+            settings = W.QToolButton()
+            settings.setText("Settings…")
+            simd = "SIMD" if SIMD_SPEEDUP_AVAILABLE else "no SIMD"
+            settings.setToolTip(f"SigMaker v{PLUGIN_VERSION} · {simd}")
+            settings.clicked.connect(lambda: self._plugin._action_settings())
+            tools.addWidget(settings)
+            self._tabs.setCornerWidget(corner)
+
+            # Windows caps the corner at the tab height. Install the bar last
+            # so font changes reach the tools first. Allow for the pane overlap.
+            class TabBar(W.QTabBar):
+                def tabSizeHint(self, index):
+                    size = super().tabSizeHint(index)
+                    size.setHeight(max(size.height(), corner.sizeHint().height() + 2))
+                    return size
+
+            self._tabs.setTabBar(TabBar())
             outer.addWidget(self._tabs)
             create = W.QWidget()
             search = W.QWidget()
@@ -81,21 +106,6 @@ class SigMakerContent:
             self._project_page = _ProjectPage(self, project)
             if isinstance(container, W.QDialog):
                 container.finished.connect(self._project_page.close)
-            corner = W.QWidget()
-            tools = W.QHBoxLayout(corner)
-            tools.setContentsMargins(0, 0, 0, 0)
-            tools.setSpacing(4)
-            about = W.QToolButton()
-            about.setText("About…")
-            about.clicked.connect(self._show_about)
-            tools.addWidget(about)
-            settings = W.QToolButton()
-            settings.setText("Settings…")
-            simd = "SIMD" if SIMD_SPEEDUP_AVAILABLE else "no SIMD"
-            settings.setToolTip(f"SigMaker v{PLUGIN_VERSION} · {simd}")
-            settings.clicked.connect(lambda: self._plugin._action_settings())
-            tools.addWidget(settings)
-            self._tabs.setCornerWidget(corner)
             self._build_create(W.QVBoxLayout(create))
             self._tabs.currentChanged.connect(self._page_changed)
         self._build_search(outer if self._search_only else W.QVBoxLayout(search), container)

@@ -66,6 +66,38 @@ class QtTests(unittest.TestCase):
         self.dialog.show()
         self.app.processEvents()
 
+    def test_corner_tools_clear_pane(self):
+        W = self.ui._qt[0]
+        tabs = self.ui._tabs
+        bar, corner = tabs.tabBar(), tabs.cornerWidget()
+        for name in ("Fusion", "Windows"):
+            style = W.QStyleFactory.create(name)
+            if style is None:
+                continue
+            style.setParent(tabs)
+            for widget in (tabs, bar, *corner.findChildren(W.QToolButton)):
+                widget.setStyle(style)
+            for pixels in (13, 22):
+                with self.subTest(style=name, pixels=pixels):
+                    font = tabs.font()
+                    font.setPixelSize(pixels)
+                    tabs.setFont(font)
+                    self.dialog.resize(480, 500)
+                    self.app.processEvents()
+                    pane = tabs.findChild(W.QStackedWidget)
+                    about, settings = (corner.layout().itemAt(i).widget() for i in range(2))
+                    self.assertGreaterEqual(settings.x() - about.x() - about.width(), 8)
+                    inset = tabs.width() - corner.x() - settings.x() - settings.width()
+                    self.assertTrue(8 <= inset <= 12, inset)
+                    self.assertLess(bar.geometry().right(), corner.x() + about.x())
+                    for button in (about, settings):
+                        self.assertTrue(corner.rect().contains(button.geometry()))
+                        self.assertGreaterEqual(button.height(), button.sizeHint().height())
+                        self.assertGreaterEqual(button.width(), button.sizeHint().width())
+                        bottom = corner.y() + button.y() + button.height()
+                        self.assertGreaterEqual(pane.y() - bottom, 6)
+                    self.assertLessEqual(abs(bar.y() + bar.height() - pane.y()), 4)
+
     def test_about_credits_project_tester_and_keeps_settings_accessible(self):
         W = self.ui._qt[0]
         corner = self.ui._tabs.cornerWidget()

@@ -893,6 +893,10 @@ non-blocking, while the local 90% CI gate remains authoritative.
 
 ### Contributing
 
+For interface changes, follow the [SigMaker UI style guide](docs/ui-style-guide.md).
+It covers native themes, editor interactions, table density and cross-platform
+layout checks.
+
 1. Fork the repository
 2. Create a feature branch
 3. Make your changes

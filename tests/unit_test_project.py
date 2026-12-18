@@ -144,6 +144,105 @@ class ProjectTests(unittest.TestCase):
             ["Ambiguous", "Missing"],
         )
 
+    def functions(self):
+        self.api.get_fchunk.return_value = MagicMock(refqty=1)
+        self.api.is_func_tail.return_value = True
+        self.api.get_func.side_effect = lambda ea: MagicMock(start_ea=ea - 4)
+
+    def test_function_destinations(self):
+        self.functions()
+        self.api.get_name.side_effect = lambda ea: "existing" if ea == 6 else ""
+        self.api.get_full_flags.side_effect = lambda ea: ea
+        self.api.has_user_name.side_effect = lambda flags: flags == 6
+        default = sm._resolve_project(self.project)
+        self.assertEqual(default[0].rename_ea, 10)
+        self.api.get_func.assert_not_called()
+        rows = sm._resolve_project(self.project, function=True)
+        self.segments((10, b"\xaa\xbb" + bytes(8) + b"\xcc\xdd"))
+        self.assertEqual(rows, self.resolve_steps(self.project, function=True))
+        row = rows[0]
+        self.assertEqual((row.matches, row.rename_ea, row.current_name), ((10,), 6, "existing"))
+        self.assertFalse(row.eligible(False))
+        self.assertTrue(row.eligible(True))
+        with self.assertRaises(ValueError):
+            sm._apply_project_renames(self.project, rows, [0], True, verified_rows=default)
+        sm._apply_project_renames(self.project, rows, [0], True)
+        self.api.set_name.assert_called_once_with(6, "Alpha", 1)
+
+    def test_function_conflicts(self):
+        self.functions()
+        self.api.is_func_tail.return_value = False
+        self.api.get_func.side_effect = lambda ea: MagicMock(start_ea=6)
+        rows = sm._resolve_project(self.project, function=True)
+        self.assertEqual([r.reason for r in rows], ["Address conflict"] * 2)
+        self.hits["AA BB"] = [10, 11]
+        self.api.is_mapped.side_effect = lambda ea: ea != 6
+        ambiguous, invalid = sm._resolve_project(self.project, function=True)
+        self.assertEqual(ambiguous.status, "Ambiguous")
+        self.assertIsNone(ambiguous.rename_ea)
+        self.assertEqual(invalid.reason, "Invalid target")
+        self.api.get_fchunk.return_value = None
+        missing = sm._resolve_project(self.project, function=True)[1]
+        self.assertIsNone(missing.rename_ea)
+        self.assertFalse(missing.eligible(True))
+
+    def test_function_chunk_without_owner(self):
+        self.functions()
+        self.api.get_func.side_effect = None
+        self.api.get_func.return_value = None
+        row = sm._resolve_project(self.project, function=True)[0]
+        self.assertEqual(row.reason, "No containing function")
+        self.assertIsNone(row.rename_ea)
+        self.assertFalse(row.eligible(True))
+
+    def test_mixed_rename_modes_rejected_even_if_verified(self):
+        self.functions()
+        rows = sm._resolve_project(self.project, function=True)
+        rows[1] = sm._resolve_project(self.project)[1]
+        with self.assertRaisesRegex(ValueError, "Inconsistent project rename mode"):
+            sm._apply_project_renames(self.project, rows, [0], False, verified_rows=rows)
+        self.api.set_name.assert_not_called()
+
+    def test_changed_function_owner_blocks_both_verification_paths(self):
+        self.functions()
+        rows = sm._resolve_project(self.project, function=True)
+        self.api.get_func.side_effect = lambda ea: MagicMock(start_ea=6 if ea == 10 else 15)
+        self.segments((10, b"\xaa\xbb" + bytes(8) + b"\xcc\xdd"))
+        fresh = self.resolve_steps(self.project, function=True, background=True)
+        self.assertEqual(fresh, sm._resolve_project(self.project, function=True))
+        self.assertEqual((rows[1].rename_ea, fresh[1].rename_ea), (16, 15))
+        for verified in (None, fresh):
+            with self.subTest(background=verified is not None), self.assertRaisesRegex(
+                ValueError, "Project results changed"
+            ):
+                sm._apply_project_renames(
+                    self.project, rows, [0, 1], False, verified_rows=verified
+                )
+        self.api.set_name.assert_not_called()
+
+    def test_function_script_and_apply_recheck_ownership(self):
+        self.functions()
+        rows = sm._resolve_project(self.project, function=True)
+        script = sm._project_script(self.project, rows, [0, 1], False)
+        with patch.dict(sys.modules, idaapi=self.api):
+            for second in (MagicMock(refqty=2), None):
+                self.api.get_fchunk.side_effect = lambda ea: second if ea == 20 else MagicMock(refqty=1)
+                with self.assertRaises(ValueError):
+                    sm._apply_project_renames(self.project, rows, [0, 1], True)
+                self.api.bin_search.side_effect = [(10, 0), (-1, 0), (20, 0), (-1, 0)]
+                with self.assertRaises(RuntimeError):
+                    exec(script, {})
+            self.api.get_fchunk.side_effect = None
+            self.api.get_func.side_effect = lambda ea: MagicMock(start_ea=ea - 5)
+            self.api.bin_search.side_effect = [(10, 0), (-1, 0)]
+            with self.assertRaises(RuntimeError):
+                exec(script, {})
+            self.api.set_name.assert_not_called()
+            self.functions()
+            self.api.bin_search.side_effect = [(10, 0), (-1, 0), (20, 0), (-1, 0)]
+            exec(script, {})
+            self.assertEqual([c.args[0] for c in self.api.set_name.call_args_list], [6, 16])
+
     def test_protection(self):
         self.api.get_name.return_value = "existing"
         self.api.has_user_name.return_value = True

@@ -5113,6 +5113,8 @@ class _ProjectRow:
     status: str
     reason: str
     target: tuple[str, str]
+    rename_ea: int | None
+    function: bool = False
 
     def eligible(self, override: bool) -> bool:
         return self.status == "Unique" and (
@@ -5283,6 +5285,7 @@ class _ProjectSnapshot:
 def _project_resolution_steps(
     project: _SignatureProject,
     *,
+    function: bool = False,
     background: bool = False,
     snapshot: _ProjectSnapshot | None = None,
     native: _SpeedupsModule | None = None,
@@ -5334,12 +5337,14 @@ def _project_resolution_steps(
 
     return (
         yield from _classify_project(
-            project, ((tuple(scan.hits), "") for scan in ordered)
+            project, ((tuple(scan.hits), "") for scan in ordered), function=function
         )
     )
 
 
-def _resolve_project(project: _SignatureProject) -> list[_ProjectRow]:
+def _resolve_project(
+    project: _SignatureProject, *, function: bool = False
+) -> list[_ProjectRow]:
     if not project.entries:
         return []
     batch = BatchSignatureSearcher(
@@ -5350,7 +5355,9 @@ def _resolve_project(project: _SignatureProject) -> list[_ProjectRow]:
         ],
     ).search()
     steps = _classify_project(
-        project, ((tuple(m.address for m in r.matches), r.error) for r in batch.results)
+        project,
+        ((tuple(m.address for m in r.matches), r.error) for r in batch.results),
+        function=function,
     )
     while True:
         try:
@@ -5359,24 +5366,43 @@ def _resolve_project(project: _SignatureProject) -> list[_ProjectRow]:
             return done.value
 
 
+def _project_function(ea: int) -> tuple[int | None, str]:
+    # get_func alone returns just the designated owner of a shared tail.
+    chunk = idaapi.get_fchunk(ea)
+    if chunk is None:
+        return None, "No containing function"
+    if idaapi.is_func_tail(chunk) and chunk.refqty != 1:
+        return None, "Shared function tail"
+    owner = idaapi.get_func(ea)
+    if owner is None:
+        return None, "No containing function"
+    return owner.start_ea, ""
+
+
 def _classify_project(
     project: _SignatureProject,
     results: typing.Iterable[tuple[tuple[int, ...], typing.Optional[str]]],
+    *,
+    function: bool = False,
 ) -> typing.Generator[str, None, list[_ProjectRow]]:
     names: dict[str, int] = {}
     addresses: dict[int, int] = {}
     collected = []
     for entry, (matches, error) in zip(project.entries, results, strict=True):
-        collected.append((entry, matches, error))
+        ea, blocked = None, ""
         names[entry.name] = names.get(entry.name, 0) + 1
         if len(matches) == 1:
             ea = matches[0]
+            if function:
+                ea, blocked = _project_function(ea)
+        collected.append((entry, matches, error, ea, blocked))
+        if ea is not None:
             addresses[ea] = addresses.get(ea, 0) + 1
         yield f"Checking conflicts {len(collected)}/{len(project.entries)}"
 
     target = _project_context()
     rows = []
-    for entry, matches, error in collected:
+    for entry, matches, error, ea, blocked in collected:
         current = ""
         if error:
             status, reason = "Invalid", error
@@ -5384,8 +5410,9 @@ def _classify_project(
             status, reason = "Missing", "No matches"
         elif len(matches) > 1:
             status, reason = "Ambiguous", "Multiple matches"
+        elif ea is None:
+            status, reason = "Unique", blocked
         else:
-            ea = matches[0]
             status = "Unique"
             flags = idaapi.get_full_flags(ea)
             current = idaapi.get_name(ea) or ""
@@ -5409,7 +5436,9 @@ def _classify_project(
                 reason = "Keep existing name"
             else:
                 reason = "Ready"
-        rows.append(_ProjectRow(entry, matches, current, status, reason, target))
+        rows.append(
+            _ProjectRow(entry, matches, current, status, reason, target, ea, function)
+        )
         yield f"Checking names {len(rows)}/{len(collected)}"
     return rows
 
@@ -5431,8 +5460,11 @@ def _reviewed_rows(
     selected = [rows[i] for i in indices]
     if any(not row.eligible(override) for row in selected):
         raise ValueError("Selection contains blocked renames")
+    function = selected[0].function
+    if any(row.function != function for row in rows):
+        raise ValueError("Inconsistent project rename mode")
     if verified_rows is None:
-        verified_rows = _resolve_project(project)
+        verified_rows = _resolve_project(project, function=function)
     if rows != verified_rows:
         raise ValueError("Project results changed. Resolve and review again.")
     return selected
@@ -5450,7 +5482,8 @@ def _apply_project_renames(
         project, rows, indices, override, verified_rows=verified_rows
     )
     for count, row in enumerate(selected):
-        ea = row.matches[0]
+        ea = row.rename_ea
+        assert ea is not None
         if not idaapi.set_name(ea, row.entry.name, idaapi.SN_CHECK | idaapi.SN_NOWARN):
             return f"Renamed {count} of {len(selected)}. IDA rejected {row.entry.name} at {ea:#x}."
     return f"Renamed {len(selected)} of {len(selected)}."
@@ -5476,6 +5509,7 @@ def _project_script(
         image, mask = _masked_signature_bytes(normalized)
         plan.append(
             (
+                row.rename_ea,
                 row.matches[0],
                 row.entry.name,
                 row.current_name,
@@ -5486,10 +5520,11 @@ def _project_script(
         )
     statements = ",\n    ".join(map(repr, plan))
     return f"""# SigMaker reviewed renames for IDAPython 9.x
-# Each row records address, new name, previous name, explicit user-name
+# Each row records destination, match, new name, previous name, explicit user-name
 # replacement approval, signature bytes and bit mask. Review before running.
 import idaapi as ida
 
+function = {selected[0].function!r}
 plan = [
     {statements},
 ]
@@ -5500,7 +5535,7 @@ if ida.retrieve_input_file_md5() != {digest!r}:
 start, end = ida.inf_get_min_ea(), ida.inf_get_max_ea()
 flags = ida.BIN_SEARCH_FORWARD | ida.BIN_SEARCH_CASE | ida.BIN_SEARCH_NOBREAK
 search = getattr(ida, "bin_search", None) or ida.bin_search3
-for ea, name, old, approved, image, mask in plan:
+for ea, match, name, old, approved, image, mask in plan:
     # Compile whole-byte wildcards, then verify partial nibbles separately.
     pattern = " ".join(f"{{b:02X}}" if m == 255 else "?" for b, m in zip(image, mask))
     binary = ida.compiled_binpat_vec_t()
@@ -5519,18 +5554,26 @@ for ea, name, old, approved, image, mask in plan:
         cursor = hit + 1
         if any(ida.get_byte(hit + i) & mask[i] != image[i] for i in partial):
             continue
-        if hit != ea:
+        if hit != match:
             raise RuntimeError("Signature moved or ambiguous: " + name)
         found = True
     if not found:
         raise RuntimeError("Signature no longer unique at reviewed address: " + name)
+    if function:
+        chunk = ida.get_fchunk(match)
+        owner = ida.get_func(match)
+        if (chunk is None or (ida.is_func_tail(chunk) and chunk.refqty != 1)
+                or owner is None or owner.start_ea != ea):
+            raise RuntimeError("Containing function changed or ambiguous: " + name)
+    elif match != ea:
+        raise RuntimeError("Unexpected rename destination: " + name)
     state = ida.get_full_flags(ea)
     if (not ida.is_mapped(ea) or ida.is_tail(state) or not ida.is_uname(name)
             or (ida.get_name(ea) or "") != old or bool(ida.has_user_name(state)) != approved
             or ida.get_name_ea(ida.BADADDR, name) != ida.BADADDR):
         raise RuntimeError("Rename conflict: " + name)
 
-for count, (ea, name, *_) in enumerate(plan):
+for count, (ea, match, name, *_) in enumerate(plan):
     if not ida.set_name(ea, name, ida.SN_CHECK | ida.SN_NOWARN):
         raise RuntimeError(f"Stopped after {{count}} renames at {{ea:#x}}")
 print(f"Renamed {{len(plan)}} entries")

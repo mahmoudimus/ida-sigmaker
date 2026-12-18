@@ -27,6 +27,29 @@ class ProjectImportIntegrationTest(unittest.TestCase):
         finally:
             idapro.close_database(save)
 
+    def test_rename_containing_function(self):
+        fixture = Path(__file__).parent / "_resources/bin/test_binary.exe"
+        if not fixture.is_file():
+            self.skipTest("Test binary not available")
+        with tempfile.TemporaryDirectory() as directory:
+            target = shutil.copyfile(fixture, Path(directory) / "target.exe")
+            with self.database(target, save=False):
+                entry, match = 0x140001010, 0x140001012
+                original = idaapi.get_name(match)
+                pattern = idaapi.get_bytes(match, 12).hex(" ").upper()
+                project = sigmaker._SignatureProject.from_table(
+                    f"reviewed_function = {pattern}"
+                )
+                rows = sigmaker._resolve_project(project, function=True)
+                self.assertEqual(rows[0].matches, (match,))
+                self.assertEqual(rows[0].rename_ea, entry)
+                self.assertEqual(rows[0].current_name, idaapi.get_name(entry))
+                self.assertFalse(rows[0].eligible(False))
+                self.assertTrue(rows[0].eligible(True))
+                sigmaker._apply_project_renames(project, rows, [0], True)
+                self.assertEqual(idaapi.get_name(entry), "reviewed_function")
+                self.assertEqual(idaapi.get_name(match), original)
+
     def test_import_closed_database_into_open_target(self):
         if not Path(sys.executable).name.lower().startswith("python"):
             self.skipTest("Run this integration test in a standalone Python interpreter")

@@ -163,6 +163,32 @@ class QtTests(unittest.TestCase):
             self.assertGreaterEqual(height, text)
             self.assertLessEqual(height, text + 5)
 
+    def test_macos_tabs_use_compact_frame_without_restyling_host(self):
+        W = self.ui._qt[0]
+        host_style = self.app.style()
+        dialog = QDialog()
+        self.addCleanup(dialog.close)
+        ui = self.sm.SigMakerContent(self.ui._plugin)
+        with patch.object(sys, "platform", "darwin"):
+            ui.build(dialog)
+        dialog.resize(640, 480)
+        dialog.show()
+        self.app.processEvents()
+        tabs = ui._tabs
+        self.assertIs(self.app.style(), host_style)
+        self.assertIs(tabs.currentWidget().style(), host_style)
+        self.assertIs(tabs.style().parent(), tabs)
+        self.assertEqual(tabs.style().objectName().lower(), "fusion")
+        self.assertIs(tabs.tabBar().style(), tabs.style())
+        self.assertEqual(tabs.tabBar().x(), 0)
+        corner = tabs.cornerWidget()
+        pane = tabs.findChild(W.QStackedWidget)
+        for button in corner.findChildren(W.QToolButton):
+            self.assertGreaterEqual(corner.y() + button.y(), 0)
+            self.assertGreaterEqual(pane.y() - corner.y() - button.y() - button.height(), 6)
+        for index in (0, 1):
+            self.assertEqual(tabs.widget(index).layout().getContentsMargins(), (9, 9, 9, 9))
+
     def test_corner_tools_clear_pane(self):
         W = self.ui._qt[0]
         tabs = self.ui._tabs

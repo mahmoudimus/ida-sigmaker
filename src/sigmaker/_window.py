@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import pathlib
+import sys
 import typing
 import weakref
 
@@ -86,7 +87,7 @@ class SigMakerContent:
         self._auto_search_ok = _database_span_bytes() <= _AUTO_SEARCH_MAX_DB_BYTES
         outer = W.QVBoxLayout(container)
         outer.setContentsMargins(10, 10, 10, 10)
-        search = container
+        search_layout = outer
         if not self._search_only:
             self._tabs = W.QTabWidget()
             corner = W.QWidget()
@@ -114,6 +115,14 @@ class SigMakerContent:
                     return size
 
             self._tabs.setTabBar(TabBar())
+            # macOS centers a segmented control across the pane border.
+            # Keep the tab frame and corner tools together above the pages.
+            if sys.platform == "darwin":
+                style = W.QStyleFactory.create("Fusion")
+                if style is not None:
+                    style.setParent(self._tabs)
+                    for widget in (self._tabs, self._tabs.tabBar(), about, settings):
+                        widget.setStyle(style)
             outer.addWidget(self._tabs)
             # QTabWidget includes hidden pages in its preferred size even with
             # an Ignored size policy. Windows can reapply that size after show.
@@ -140,9 +149,14 @@ class SigMakerContent:
             self._project_page = _ProjectPage(self, project)
             if isinstance(container, W.QDialog):
                 container.finished.connect(self._project_page.close)
-            self._build_create(W.QVBoxLayout(create))
+            create_layout = W.QVBoxLayout(create)
+            search_layout = W.QVBoxLayout(search)
+            if sys.platform == "darwin":
+                for layout in (create_layout, search_layout):
+                    layout.setContentsMargins(9, 9, 9, 9)
+            self._build_create(create_layout)
             self._tabs.currentChanged.connect(self._page_changed)
-        self._build_search(outer if self._search_only else W.QVBoxLayout(search), container)
+        self._build_search(search_layout, container)
 
     def _show_about(self):
         W, G, C = self._qt

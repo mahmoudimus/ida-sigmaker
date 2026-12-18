@@ -123,6 +123,16 @@ class TestHCLIPackaging(unittest.TestCase):
             self.assertIs(sys.modules["sigmaker"], installed)
             self.assertEqual(sys.path, original_path)
 
+    def test_idapython_runs_entry_code_in_the_loader_namespace(self):
+        spec = importlib.util.spec_from_file_location("ida_plugin_test", ROOT / self.plugin["entryPoint"])
+        entry = importlib.util.module_from_spec(spec)
+        idaapi = MagicMock(Form=object, plugin_t=object, UI_Hooks=object)
+        with patch.dict(sys.modules, {"idaapi": idaapi, "sigmaker._speedups": None}):
+            spec.loader.exec_module(entry)
+            # IDAPython's _extlang_call_func evaluates the code with the loader's globals.
+            plugin = eval(entry.PLUGIN_ENTRY.__code__, vars(entry))
+            self.assertIs(type(plugin), sys.modules["_sigmaker_hcli"].SigMakerPlugin)
+
     def test_hcli_installs_the_matching_speedup_wheel(self):
         self.assertEqual(
             self.plugin["pythonDependencies"],

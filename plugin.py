@@ -28,4 +28,10 @@ def _load_plugin():
     return package.PLUGIN_ENTRY
 
 
-PLUGIN_ENTRY = _load_plugin()
+_package_entry = _load_plugin()
+
+
+def PLUGIN_ENTRY():
+    # IDAPython runs this code with plugin.py's globals. A normal call here
+    # lets the package entry point resolve SigMakerPlugin in its own globals.
+    return _package_entry()

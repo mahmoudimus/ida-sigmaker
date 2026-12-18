@@ -880,6 +880,7 @@ class InMemoryBuffer:
         segments: list[tuple[int, int]] = []
         seg = idaapi.get_first_seg()
         previous_start: typing.Optional[int] = None
+        last_update = [-1.0]
         while seg:
             start_ea = int(seg.start_ea)
             if previous_start is not None and start_ea <= previous_start:
@@ -888,12 +889,24 @@ class InMemoryBuffer:
                     f"0x{start_ea:X} after 0x{previous_start:X}"
                 )
             previous_start = start_ea
-            segments.append((start_ea, int(seg.end_ea) - start_ea))
+            size = int(seg.end_ea) - start_ea
+            if title is None:
+                self._read_segment_into(
+                    start_ea,
+                    size,
+                    total_bytes=0,
+                    loaded_before=0,
+                    title=None,
+                    last_update=last_update,
+                )
+            else:
+                segments.append((start_ea, size))
             seg = idaapi.get_next_seg(start_ea)
 
+        if title is None:
+            return
         total_bytes = sum(size for _, size in segments if size > 0)
         loaded = 0
-        last_update = [-1.0]
         for start_ea, size in segments:
             loaded += self._read_segment_into(
                 start_ea,

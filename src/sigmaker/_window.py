@@ -175,10 +175,8 @@ class SigMakerContent:
         credits.setColumnMinimumWidth(0, logo_width)
         credits.setColumnStretch(1, 1)
         credits.addWidget(W.QLabel("<b>Shoutouts</b>"), 0, 0, 1, 2)
-        for column, title in enumerate(("Tester", "Contribution")):
-            credits.addWidget(W.QLabel(f"<small><b>{title}</b></small>"), 1, column)
-        credits.addWidget(link("@AceSLS", "https://github.com/AceSLS"), 2, 0)
-        credits.addWidget(W.QLabel("Thanks for all the testing!"), 2, 1)
+        credits.addWidget(link("@AceSLS", "https://github.com/AceSLS"), 1, 0)
+        credits.addWidget(W.QLabel("Thanks for all the testing!"), 1, 1)
         layout.addLayout(credits)
 
         buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok)

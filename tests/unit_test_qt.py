@@ -123,8 +123,9 @@ class QtTests(unittest.TestCase):
         ):
             self.assertIn(f'href="{url}"', links)
         self.assertIn("@AceSLS", links)
-        self.assertIn("Tester", text)
-        self.assertIn("Contribution", text)
+        self.assertIn("Shoutouts", text)
+        self.assertNotIn("Tester", text)
+        self.assertNotIn("Contribution", text)
         self.assertIn("Thanks for all the testing!", [label.text() for label in labels])
         box.findChild(W.QPushButton).click()
         self.assertFalse(box.isVisible())

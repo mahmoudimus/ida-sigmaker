@@ -66,6 +66,65 @@ class QtTests(unittest.TestCase):
         self.dialog.show()
         self.app.processEvents()
 
+    def test_code_font_follows_disassembly_view(self):
+        sm, ui = self.sm, self.ui
+        W, G, _ = ui._qt
+        view = W.QWidget()
+        font = G.QFont(ui._mono)
+        font.setFamily(G.QFontInfo(font).family())
+        font.setPixelSize(26)
+        font.setBold(True)
+        view.setFont(font)
+        api = sm.idaapi
+        with patch.object(api, "get_last_widget", return_value=None), patch.object(
+            api, "find_widget", return_value=object()
+        ), patch.object(api, "get_widget_type", return_value=api.BWN_DISASM), patch.object(
+            api.PluginForm, "TWidgetToPyQtWidget", return_value=view
+        ):
+            dialog = W.QDialog()
+            self.addCleanup(dialog.close)
+            content = sm.SigMakerContent(ui._plugin)
+            content.build(dialog)
+        self.assertEqual(content._mono.pixelSize(), 26)
+        self.assertTrue(content._mono.bold())
+        self.assertEqual(content._search_edit.font().pixelSize(), 26)
+        self.assertEqual(content._project_page.pattern.font().pixelSize(), 26)
+        self.assertEqual(content._source.font().pixelSize(), 26)
+        self.assertNotEqual(content._tabs.font().pixelSize(), 26)
+        sig = sm.Signature([sm.SignatureByte(0x90, False)])
+        content.show_signature_result(sm.GeneratedSignature(sig), sm.SigMakerSettings())
+        cell = content._editor.cells[0]
+        self.assertEqual(cell.font().pixelSize(), 26)
+        self.assertGreaterEqual(cell.height(), cell.fontMetrics().height() + 4)
+
+    def test_code_font_fallback_order(self):
+        api = self.sm.idaapi
+        with patch.object(api, "get_last_widget", side_effect=RuntimeError("no view")):
+            content = self.sm.SigMakerContent(self.ui._plugin, search_only=True)
+            dialog = QDialog()
+            content.build(dialog)
+        self.assertEqual(content._mono.families()[:5], [
+            "JetBrains Mono", "Cascadia Mono", "IBM Plex Mono", "Menlo", "Consolas"
+        ])
+        self.assertTrue(self.ui._qt[1].QFontInfo(content._mono).fixedPitch())
+
+    def test_missing_listing_family_uses_fallback_at_listing_size(self):
+        api = self.sm.idaapi
+        W, G, _ = self.ui._qt
+        view = W.QWidget()
+        font = G.QFont("Missing SigMaker Test Font")
+        font.setStyleHint(G.QFont.StyleHint.Monospace)
+        font.setPixelSize(21)
+        view.setFont(font)
+        with patch.object(api, "get_last_widget", return_value=object()), patch.object(
+            api, "get_widget_type", return_value=api.BWN_DISASM
+        ), patch.object(api.PluginForm, "TWidgetToPyQtWidget", return_value=view):
+            content = self.sm.SigMakerContent(self.ui._plugin, search_only=True)
+            dialog = QDialog()
+            content.build(dialog)
+        self.assertEqual(content._mono.families()[0], "JetBrains Mono")
+        self.assertEqual(content._mono.pixelSize(), 21)
+
     def test_corner_tools_clear_pane(self):
         W = self.ui._qt[0]
         tabs = self.ui._tabs

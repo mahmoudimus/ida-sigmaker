@@ -236,6 +236,11 @@ to several functions, so a match there does not identify a unique owner.
 The **Search** tab keeps its matches separate, so you can return to **Create**
 without losing the generated signature.
 
+When a window opens, SigMaker uses the IDA disassembly view’s monospace font
+for signatures, addresses and symbols. If the view or font is unavailable,
+it tries JetBrains Mono, Cascadia Mono, IBM Plex Mono, Menlo, Consolas and
+the system monospace font, in that order. No font installation is required.
+
 The editor opens in compact view. Each group starts with the instruction
 mnemonic and its hexadecimal offset from the signature start. **Show operands**
 switches to one instruction per line. SigMaker remembers that choice.

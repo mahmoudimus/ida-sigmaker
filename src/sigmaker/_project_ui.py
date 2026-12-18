@@ -415,7 +415,7 @@ class _ProjectPage:
         detail.setContentsMargins(12, 7, 12, 7)
         detail.setSpacing(3)
         self.summary = host._label("")
-        self.summary.setFont(font)
+        self.summary.setFont(host._mono)
         self.summary.setWordWrap(False)
         detail.addWidget(self.summary)
         self.explanation = host._label("")
@@ -785,6 +785,8 @@ class _ProjectPage:
         else:
             fields = [row.entry.name, address, row.current_name, status, row.reason]
         item = W.QTreeWidgetItem(fields)
+        for col in range(4 if review else 3):
+            item.setFont(col, self.host._mono)
         for col, text in enumerate(fields):
             item.setToolTip(col, _project_tooltip(text))
         if review:

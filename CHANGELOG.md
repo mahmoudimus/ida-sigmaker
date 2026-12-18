@@ -6,6 +6,7 @@ All notable user-visible changes to this plugin are documented here. The format 
 
 ### Changed
 
+- Code and signatures follow IDA’s disassembly font. If unavailable, SigMaker prefers JetBrains Mono, Cascadia Mono and IBM Plex Mono before platform defaults.
 - **Ctrl-Alt-S** opens or focuses SigMaker. **Ctrl-Alt-F** opens Search. Assign a shortcut to **Signature at cursor** in IDA to generate and copy in one step. The Create menu keeps cursor, function, xref and selection actions together. Settings persist across sessions.
 - Inspect one output format at a time and switch formats without rerunning generation. Search keeps its own results. Recent signatures remain available during the session.
 - Project groups import actions by source. About and Settings have more space between them and the tab border.

@@ -38,6 +38,29 @@ from ._project_ui import _ProjectPage
 _ABOUT_LOGO = None
 
 
+def _code_font(G):
+    font = G.QFontDatabase.systemFont(G.QFontDatabase.SystemFont.FixedFont)
+    system = font.family() if G.QFontInfo(font).fixedPitch() else "monospace"
+    # Read the listing itself. The dock and its title use the UI font.
+    with contextlib.suppress(AttributeError, RuntimeError, TypeError, ValueError):
+        viewer = idaapi.get_last_widget(idaapi.IWID_DISASM) or idaapi.find_widget("IDA View-A")
+        if viewer and idaapi.get_widget_type(viewer) == idaapi.BWN_DISASM:
+            widget = idaapi.PluginForm.TWidgetToPyQtWidget(viewer)
+            listing = widget.font()
+            if isinstance(listing, G.QFont):
+                font = G.QFont(listing)
+                info = G.QFontInfo(font)
+                # Qt can substitute an unrelated fixed font for a missing family.
+                if info.fixedPitch() and info.family().casefold() == font.family().casefold():
+                    return font
+
+    font.setFamilies([
+        "JetBrains Mono", "Cascadia Mono", "IBM Plex Mono", "Menlo", "Consolas", system
+    ])
+    font.setStyleHint(G.QFont.StyleHint.Monospace)
+    return font
+
+
 class SigMakerContent:
     """Shared Create, Search and Project pages for the floating dialogs."""
 
@@ -58,10 +81,7 @@ class SigMakerContent:
             return
         W, G, C = self._qt
         self._user_role = int(C.Qt.ItemDataRole.UserRole)
-        self._mono = G.QFontDatabase.systemFont(G.QFontDatabase.SystemFont.FixedFont)
-        if not G.QFontInfo(self._mono).fixedPitch():
-            self._mono = G.QFont("monospace")
-            self._mono.setStyleHint(G.QFont.StyleHint.Monospace)
+        self._mono = _code_font(G)
         self._auto_search_ok = _database_span_bytes() <= _AUTO_SEARCH_MAX_DB_BYTES
         outer = W.QVBoxLayout(container)
         outer.setContentsMargins(10, 10, 10, 10)
@@ -229,6 +249,7 @@ class SigMakerContent:
         W, G, C = self._qt
         actions = W.QHBoxLayout()
         self._source = self._label("")
+        self._source.setFont(self._mono)
         self._source.setTextFormat(C.Qt.TextFormat.RichText)
         self._source.setWordWrap(False)
         actions.addWidget(self._source, 1)
@@ -270,6 +291,7 @@ class SigMakerContent:
         context = W.QHBoxLayout()
         self._generation_context = self._label("")
         self._chunk_picker = W.QComboBox()
+        self._chunk_picker.setFont(self._mono)
         self._chunk_picker.setAccessibleName("Function chunk")
         self._chunk_picker.currentIndexChanged.connect(self._select_chunk)
         context.addWidget(self._generation_context, 1)
@@ -588,9 +610,11 @@ class SigMakerContent:
         payload = {}
         if ea is not None:
             payload["jump"] = int(ea)
+        if ea is not None or tree is self._recent_tree:
             item.setFont(0, self._mono)
         if copy_text is not None:
             payload["copy"] = copy_text
+        if copy_text is not None or tree is self._search_tree:
             item.setFont(1, self._mono)
         item.setToolTip(1, copy_text or str(right))
         item.setData(0, self._user_role, payload)

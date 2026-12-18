@@ -34,10 +34,6 @@ class _SignatureEditor:
         layout = W.QVBoxLayout(self.widget)
         layout.setContentsMargins(0, 0, 0, 0)
         self._mono = G.QFont(host._mono)
-        if self._mono.pointSizeF() > 0:
-            self._mono.setPointSizeF(self._mono.pointSizeF() + 2)
-        else:
-            self._mono.setPixelSize(self._mono.pixelSize() + 2)
         palette = self.widget.palette()
         dark = (
             palette.window().color().lightness()
@@ -371,7 +367,8 @@ class _SignatureEditor:
                 )
                 cell.clicked.connect(lambda _=False, i=i: self._click(i))
                 width = max(32, cell.fontMetrics().horizontalAdvance("00") + 12)
-                cell.setFixedSize(width, 30 if detailed else 36)
+                height = max(30 if detailed else 36, cell.fontMetrics().height() + 6)
+                cell.setFixedSize(width, height)
                 line.addWidget(cell)
                 self.cells.append(cell)
             if detailed:

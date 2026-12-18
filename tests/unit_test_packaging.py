@@ -33,10 +33,25 @@ SUPPORTED_IDA_VERSIONS = [
 ]
 
 
+class TestWorkflowConfiguration(unittest.TestCase):
+    def test_external_actions_are_pinned_to_commit_shas(self):
+        workflows = ROOT / ".github" / "workflows"
+        for workflow in (*workflows.glob("*.yml"), *workflows.glob("*.yaml")):
+            for number, line in enumerate(workflow.read_text().splitlines(), 1):
+                match = re.match(r"\s*(?:-\s+)?uses:\s*(\S+)", line)
+                if not match:
+                    continue
+                action = match.group(1).strip("\"'")
+                if action.startswith("./"):
+                    continue
+                with self.subTest(workflow=workflow.name, line=number):
+                    self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
+
+
 class TestWheelBuildConfiguration(unittest.TestCase):
     def test_release_workflow_builds_supported_cpython_wheels(self):
         workflow = (ROOT / ".github" / "workflows" / "deploy.yml").read_text()
-        self.assertIn("pypa/cibuildwheel@v3.4.1", workflow)
+        self.assertIn("pypa/cibuildwheel@8d2b08b68458a16aeb24b64e68a09ab1c8e82084 # v3.4.1", workflow)
         selection = re.search(r'CIBW_BUILD: "([^"]+)"', workflow)
         self.assertIsNotNone(selection)
         self.assertEqual(

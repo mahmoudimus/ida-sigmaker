@@ -20,7 +20,7 @@ jobs:
         outputs:
             sha256: ${{ steps.verify.outputs.sha256 }}
         steps:
-            - uses: actions/checkout@v5
+            - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
               with:
                   ref: ${{ inputs.ref || github.sha }}
                   persist-credentials: false
@@ -41,7 +41,7 @@ jobs:
                   python3 -m py_compile "$SIGMAKER_STANDALONE"
                   echo "sha256=$(sha256sum "$SIGMAKER_STANDALONE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
-            - uses: actions/upload-artifact@v4
+            - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: sigmaker-standalone
                   path: dist/sigmaker.py

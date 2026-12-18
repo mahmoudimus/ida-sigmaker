@@ -72,14 +72,14 @@ jobs:
         permissions:
             contents: write
         steps:
-            - uses: actions/checkout@v5
+            - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
               with:
                   ref: ${{ needs.prepare.outputs.ref }}
                   persist-credentials: false
                   sparse-checkout: CHANGELOG.md
                   sparse-checkout-cone-mode: false
 
-            - uses: actions/download-artifact@v5
+            - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
               with:
                   name: sigmaker-standalone
                   path: dist
@@ -129,7 +129,7 @@ jobs:
                   } > release_body.md
 
             - name: Publish GitHub release
-              uses: softprops/action-gh-release@v2
+              uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
               with:
                   files: dist/sigmaker.py
                   fail_on_unmatched_files: true

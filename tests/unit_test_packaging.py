@@ -65,14 +65,40 @@ class TestWheelBuildConfiguration(unittest.TestCase):
 
 
 class TestStandaloneBuild(unittest.TestCase):
-    def test_default_and_release_outputs_match(self):
-        command = [sys.executable, str(ROOT / "tools/build_standalone.py")]
+    def test_default_build_writes_both_artifacts(self):
+        from tools.build_standalone import build_engine
+
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(command, cwd=tmp, check=True)
-            subprocess.run([*command, "sigmaker.py"], cwd=tmp, check=True)
-            expected = build_standalone().encode("utf-8")
-            for name in ("dist/sigmaker.py", "sigmaker.py"):
-                self.assertEqual((pathlib.Path(tmp) / name).read_bytes(), expected)
+            subprocess.run([sys.executable, str(ROOT / "tools/build_standalone.py")], cwd=tmp, check=True)
+            dist = pathlib.Path(tmp) / "dist"
+            self.assertEqual((dist / "sigmaker.py").read_bytes(), build_standalone().encode("utf-8"))
+            self.assertEqual((dist / "sigmaker_engine.py").read_bytes(), build_engine().encode("utf-8"))
+
+    def test_explicit_output_writes_only_the_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(
+                [sys.executable, str(ROOT / "tools/build_standalone.py"), "sigmaker.py"], cwd=tmp, check=True
+            )
+            plugin = pathlib.Path(tmp) / "sigmaker.py"
+            self.assertEqual(list(pathlib.Path(tmp).iterdir()), [plugin])
+            self.assertEqual(plugin.read_bytes(), build_standalone().encode("utf-8"))
+
+    def test_release_checks_both_ci_artifacts(self):
+        workflows = ROOT / ".github/workflows"
+        build = (workflows / "standalone.yml").read_text()
+        release = (workflows / "release.yml").read_text()
+        self.assertIn("python3 tools/build_standalone.py\n", build)
+        self.assertIn("python3 -m unittest tests.unit_test_embedder -v", build)
+        for artifact, path, digest in (
+            ("standalone", "dist/sigmaker.py", "sha256"),
+            ("engine", "dist/sigmaker_engine.py", "engine_sha256"),
+        ):
+            self.assertIn(f"SIGMAKER_{artifact.upper()}: {path}", build)
+            self.assertIn(f"name: sigmaker-{artifact}", build)
+            self.assertIn(f"name: sigmaker-{artifact}", release)
+            self.assertIn(f"needs.standalone.outputs.{digest}", release)
+            self.assertIn(f'{path}" | sha256sum --check', release)
+            self.assertIn(path, release.split("files: |")[-1])
 
 
 class TestHCLIPackaging(unittest.TestCase):

@@ -10,6 +10,7 @@ import contextlib
 import csv
 import dataclasses
 import gc
+import importlib.machinery
 import inspect
 import itertools
 import io
@@ -4586,6 +4587,30 @@ class TestUniqueSignatureGeneratorPartialOnCancel(CoveredUnitTest):
             "match_count must be None when no prior trustworthy count exists",
         )
 
+    def test_continue_prompt_is_plugin_only(self):
+        cfg = dataclasses.replace(
+            self._make_cfg(), max_single_signature_length=1, ask_longer_signature=True
+        )
+        for engine in (True, False):
+            with self.subTest(engine=engine), patch.object(
+                sigmaker, "_ENGINE_ONLY", engine
+            ), patch.object(
+                sigmaker.idaapi, "ask_yn", return_value=sigmaker.idaapi.ASKBTN_YES
+            ) as ask, patch.object(
+                sigmaker.SignatureSearcher, "count_matches", side_effect=[2, 2, 1]
+            ):
+                gen = self._make_generator(cancel_after_iterations=99)
+                if engine:
+                    with self.assertRaisesRegex(sigmaker.Unexpected, "length constraints"):
+                        gen.generate(0x1000, cfg, policy=sigmaker.GenerationPolicy.strict())
+                    ask.assert_not_called()
+                else:
+                    result = gen.generate(0x1000, cfg, policy=sigmaker.GenerationPolicy.strict())
+                    self.assertEqual(result.status, sigmaker.GenerationStatus.UNIQUE)
+                    ask.assert_called_once_with(
+                        sigmaker.idaapi.ASKBTN_NO, "Signature is already 2 bytes. Continue?"
+                    )
+
     def test_progress_dialog_opens_with_generating_signature_message(self):
         # Issue #27: ProgressBox-owned wait box should appear with the
         # CREATE_UNIQUE-specific initial message.
@@ -5584,6 +5609,32 @@ class TestRefineOffsetsInto(CoveredUnitTest):
         )
 
 
+class TestEngineProgress(CoveredUnitTest):
+    @patch.object(sigmaker, "_ENGINE_ONLY", True)
+    def test_progress_completion_with_recursive_cancel_hook(self):
+        host = sigmaker.UIServices(cancel_requested=sigmaker.idaapi_user_canceled)
+        with sigmaker.UIServices.use(host):
+            self.assertEqual(list(sigmaker.ProgressBox([1])), [1])
+
+    @patch.object(sigmaker, "_ENGINE_ONLY", True)
+    def test_host_progress_and_cancellation(self):
+        messages = []
+        progress = MagicMock()
+        host = sigmaker.UIServices(
+            progress=progress,
+            replace_progress_message=messages.append,
+            cancel_requested=MagicMock(side_effect=[False, True]),
+        )
+        with sigmaker.UIServices.use(host):
+            steps = iter(sigmaker.ProgressBox([1, 2], initial_message="Searching", clock=lambda: 5))
+            self.assertEqual(next(steps), 1)
+            with self.assertRaises(sigmaker.UserCanceledError):
+                next(steps)
+        progress.assert_called_once_with("Searching")
+        progress.return_value.__exit__.assert_called_once()
+        self.assertEqual(messages, ["Processing (1/2) | Elapsed: 0s"])
+
+
 class TestSpeedupsCompatibility(CoveredUnitTest):
     """Optional extension compatibility is validated before its kernels run."""
 
@@ -5598,6 +5649,65 @@ class TestSpeedupsCompatibility(CoveredUnitTest):
         changes.setdefault("Signature", bytes.fromhex)
         changes.setdefault("scan_bytes", lambda data, sig: bytes(data).find(sig))
         return _test_speedups_module(**changes)
+
+    def test_engine_retains_already_configured_speedups(self):
+        native = self._module()
+        self.assertTrue(sigmaker._Speedups.configure(native))
+        with (
+            patch.object(sigmaker, "_ENGINE_ONLY", True),
+            patch.object(sigmaker, "_load_speedups_sibling") as sibling,
+            patch.object(sigmaker, "_load_installed_speedups") as installed,
+        ):
+            sigmaker._initialize_speedups()
+        sibling.assert_not_called()
+        installed.assert_not_called()
+        self.assertIs(sigmaker._Speedups.current().module, native)
+
+    def test_engine_discovers_wheel_after_missing_sibling(self):
+        native = self._module()
+        loader = MagicMock()
+        loader.create_module.return_value = native
+        spec = importlib.machinery.ModuleSpec("simd_scan", loader)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = pathlib.Path(tmp)
+            wheel = root / "wheel"
+            directory = wheel / "_speedups"
+            directory.mkdir(parents=True)
+            suffix = importlib.machinery.EXTENSION_SUFFIXES[0]
+            candidate = directory / f"simd_scan{suffix}"
+            candidate.touch()
+            package = types.SimpleNamespace(submodule_search_locations=[root, wheel, root])
+            stack.enter_context(patch.object(sigmaker, "__file__", str(root / "engine.py")))
+            stack.enter_context(patch.object(sigmaker, "_ENGINE_ONLY", True))
+            for name in ("simd_scan", "_SimdSignature", "_simd_scan_bytes"):
+                stack.enter_context(patch.object(sigmaker, name, None, create=True))
+            with patch("importlib.util.find_spec", return_value=package), patch(
+                "importlib.util.spec_from_file_location", return_value=spec
+            ) as locate:
+                sigmaker._initialize_speedups()
+            locate.assert_called_once_with("sigmaker._speedups.simd_scan", candidate)
+            loader.exec_module.assert_called_once_with(native)
+            self.assertIs(sigmaker._Speedups.current().module, native)
+            self.assertIs(sigmaker._SimdSignature, native.Signature)
+            self.assertIs(sigmaker._simd_scan_bytes, native.scan_bytes)
+
+    def test_engine_retains_python_fallback_when_wheel_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            directory = root / "_speedups"
+            directory.mkdir()
+            (directory / "simd_scan.invalid").touch()
+            package = types.SimpleNamespace(submodule_search_locations=[root])
+            with (
+                patch.object(sigmaker, "_ENGINE_ONLY", True),
+                patch.object(sigmaker, "__file__", str(root / "engine.py")),
+                patch.object(importlib.machinery, "EXTENSION_SUFFIXES", [".missing", ".invalid"]),
+                patch("importlib.util.spec_from_file_location", return_value=None),
+                patch("importlib.util.find_spec", side_effect=[None, package, OSError("missing")]),
+            ):
+                for _ in range(3):
+                    sigmaker._initialize_speedups()
+                    self.assertFalse(sigmaker._Speedups.current().available)
 
     def test_later_match_disables_api_compatible_extension(self):
         for lane in (3, 20):

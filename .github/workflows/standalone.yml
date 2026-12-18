@@ -10,6 +10,9 @@ on:
             sha256:
                 description: Digest of the tested plugin
                 value: ${{ jobs.build.outputs.sha256 }}
+            engine_sha256:
+                description: Digest of the tested engine, empty for plugin-only tags
+                value: ${{ jobs.build.outputs.engine_sha256 }}
 
 permissions:
     contents: read
@@ -19,24 +22,36 @@ jobs:
         runs-on: ubuntu-24.04
         outputs:
             sha256: ${{ steps.verify.outputs.sha256 }}
+            engine_sha256: ${{ steps.verify.outputs.engine_sha256 }}
         steps:
             - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
               with:
                   ref: ${{ inputs.ref || github.sha }}
                   persist-credentials: false
 
-            - name: Assemble and test the single-file plugin
+            - name: Assemble and test the plugin and engine
               id: verify
               env:
+                  RELEASE_REF: ${{ inputs.ref }}
+                  SIGMAKER_ENGINE: dist/sigmaker_engine.py
                   SIGMAKER_STANDALONE: dist/sigmaker.py
               run: |
                   if [ -f tools/build_standalone.py ]; then
-                    python3 tools/build_standalone.py "$SIGMAKER_STANDALONE"
+                    python3 tools/build_standalone.py
+                    if grep -q '^def build_engine(' tools/build_standalone.py; then
+                      test -s "$SIGMAKER_ENGINE"
+                    fi
                     python3 -m unittest tests.unit_test_embedder -v
                   else
                     # Manual releases of historical tags predate the UI split.
                     test ! -f src/sigmaker/_window.py
-                    install -D -m 644 src/sigmaker/__init__.py "$SIGMAKER_STANDALONE"
+                    mkdir -p dist
+                    install -m 644 src/sigmaker/__init__.py "$SIGMAKER_STANDALONE"
+                  fi
+                  # Older release tags built only the plugin. CI always requires both.
+                  if [ -z "$RELEASE_REF" ] || [ -f "$SIGMAKER_ENGINE" ]; then
+                    python3 -m py_compile "$SIGMAKER_ENGINE"
+                    echo "engine_sha256=$(sha256sum "$SIGMAKER_ENGINE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
                   fi
                   python3 -m py_compile "$SIGMAKER_STANDALONE"
                   echo "sha256=$(sha256sum "$SIGMAKER_STANDALONE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
@@ -45,4 +60,11 @@ jobs:
               with:
                   name: sigmaker-standalone
                   path: dist/sigmaker.py
+                  if-no-files-found: error
+
+            - uses: actions/upload-artifact@v4
+              if: steps.verify.outputs.engine_sha256 != ''
+              with:
+                  name: sigmaker-engine
+                  path: dist/sigmaker_engine.py
                   if-no-files-found: error

@@ -1,4 +1,4 @@
-"""Assemble the dependency-free IDA plugin without importing IDA or Qt."""
+"""Assemble the IDA plugin and headless engine without importing IDA or Qt."""
 
 import argparse
 import ast
@@ -72,10 +72,51 @@ def build_standalone() -> str:
     return source
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", nargs="?", type=Path, default=Path("dist/sigmaker.py"))
-    output = parser.parse_args().output
-    source = build_standalone()
+ENGINE_EXPORTS = """
+    Signature SignatureByte SignatureType Match SigMakerConfig GenerationPolicy
+    GenerationStatus WildcardPolicy OperandProcessor InstructionProcessor
+    SignatureMaker GeneratedSignature XrefGeneratedSignature XrefFinder
+    SignatureParser SignatureSearcher SearchResults SigText SignatureFormatter
+    IdaFormatter X64DbgFormatter MaskedBytesFormatter ByteArrayBitmaskFormatter
+    ProgressReporter Unexpected UserCanceledError SIMD_SPEEDUP_AVAILABLE UIServices
+    BatchSignatureSearcher BatchSearchResults BatchSearchFormatter
+    BatchSearchTextFormatter BatchSearchCsvFormatter BatchSearchJsonFormatter
+    CrossBuildVerdict CrossBuildSlot CrossBuildMerge CrossBuildText CrossBuildSignature
+    CrossBuildSignatureMaker start_profiling stop_profiling
+""".split()
+
+
+def build_engine() -> str:
+    """Exclude plugin-only regions, including the UI tail, before compilation."""
+    source = (PACKAGE / "__init__.py").read_text(encoding="utf-8")
+    if source.count("# END ENGINE") != 1:
+        raise ValueError("Expected one end-of-engine marker")
+    lines = []
+    skipping = False
+    for line in source.partition("# END ENGINE")[0].splitlines(keepends=True):
+        marker = line.strip()
+        if marker in ("# BEGIN PLUGIN ONLY", "# END PLUGIN ONLY"):
+            if skipping == (marker == "# BEGIN PLUGIN ONLY"):
+                raise ValueError(f"Unexpected marker: {marker}")
+            skipping = not skipping
+        elif not skipping:
+            lines.append(line)
+    if skipping:
+        raise ValueError("Unclosed plugin-only region")
+    source = "".join(lines).rstrip() + f"\n\n\n__all__ = {ENGINE_EXPORTS!r}\n"
+    compile(source, "sigmaker_engine.py", "exec")
+    return source
+
+
+def _write(output: Path, source: str) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(source.encode("utf-8"))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", nargs="?", type=Path, help="write only the plugin here")
+    output = parser.parse_args().output
+    _write(output or Path("dist/sigmaker.py"), build_standalone())
+    if output is None:
+        _write(Path("dist/sigmaker_engine.py"), build_engine())

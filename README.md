@@ -112,10 +112,15 @@ Run this command from the repository root with Python 3.10 or newer.
 python tools/build_standalone.py
 ```
 
-Copy the resulting `dist/sigmaker.py` to your IDA Pro plugins directory and
-restart IDA. To choose another output path, pass it as an argument, for example
-`python tools/build_standalone.py build/sigmaker.py`. The builder uses only the
-standard library. Copying `src/sigmaker/__init__.py` alone leaves out the UI modules.
+The builder uses only the standard library and writes two files.
+
+- **Plugin** — Copy `dist/sigmaker.py` to your IDA Pro plugins directory and restart IDA.
+- **Engine** — Keep `dist/sigmaker_engine.py` outside the plugins directory and
+  [import it from your script](#gui-and-headless-embedding).
+
+To build only the plugin at a custom path, run
+`python tools/build_standalone.py build/sigmaker.py`. Copying
+`src/sigmaker/__init__.py` alone leaves out the UI modules.
 
 ### Install with hcli
 
@@ -665,12 +670,22 @@ address.
 
 #### GUI and headless embedding
 
-For a single vendored file, use the release asset or [build it from source](#build-from-source).
-The standalone file keeps the engine before `class Profiler:` for hosts that
-strip the UI. A normal `import sigmaker` uses the package modules directly.
+For a script that needs signature generation and search without Qt, Project
+or plugin registration, download `sigmaker_engine.py` from a
+[release](https://github.com/mahmoudimus/ida-sigmaker/releases), extract the
+**sigmaker-engine** artifact from CI or [build it from source](#build-from-source).
+Place it on your Python import path. It still requires IDA's `idaapi` module.
+The module lists its public API in `__all__` and uses optional SIMD speedups
+when available.
 
-`SignatureSearcher` and `BatchSignatureSearcher` select their default services
-once from the host:
+The full plugin keeps the `class Profiler:` boundary for existing embedders
+that strip the UI. A normal `import sigmaker` uses the package modules directly.
+
+The engine uses headless progress and cancellation defaults even in graphical
+IDA. Its display helpers leave the clipboard untouched.
+
+In the full plugin, `SignatureSearcher` and `BatchSignatureSearcher` select their
+default services once from the host.
 
 | Host | Search progress and cancellation |
 | --- | --- |
@@ -687,12 +702,13 @@ before importing SigMaker, then use the same search API:
 
 ```python
 import idapro
-import sigmaker
+import sigmaker_engine as sigmaker
 
-results = sigmaker.BatchSignatureSearcher.from_text(text).search()
+# With a database open, search for a pattern.
+results = sigmaker.BatchSignatureSearcher.from_text("AA BB ?? DD").search()
 ```
 
-To force headless search even inside graphical IDA, scope an empty service set
+To force headless search in the full plugin, scope an empty service set
 to the operation:
 
 ```python
@@ -718,9 +734,9 @@ with sigmaker.UIServices.use(services):
 context manager. Within an explicitly constructed `UIServices`, omitted fields
 use their headless no-op defaults.
 
-`UIServices` isolates search-side UI behavior. It does not remove the plugin's
-Form, action, or menu classes from the full module; producing a distributable
-engine-only source file remains a separate packaging concern.
+To profile a script, call `sigmaker.start_profiling()` before the work and
+`sigmaker.stop_profiling("search.prof")` afterwards. The latter writes the
+profile and a text summary and returns the profile path.
 
 #### Display and export
 
@@ -916,6 +932,18 @@ Projects that build on or embed the `sigmaker` library:
 - [koyzdev/sigdrift](https://github.com/koyzdev/sigdrift) is a batch signature-generation script that imports the library and calls `SignatureMaker().make_signature(ea, SigMakerConfig(...))` and `XrefFinder()`, formatting results via `f"{sig:ida}"` and `f"{sig:mask}"`.
 
 Building something on top of `sigmaker`? Open a PR or an issue and I will add it here.
+
+The `downstream` CI job verifies the SHA-256 of the uploaded `sigmaker-engine`
+artifact, substitutes it for `_sigmaker.py` in a temporary copy of ida-pro-mcp,
+and runs upstream's `api_sigmaker` tests on two ELF fixtures under IDALib.
+The same job loads the engine as `sigmaker.py` in a temporary directory for
+[SigDrift](https://github.com/koyzdev/sigdrift). Its unmodified batch scripts
+exercise direct, xref and combined generation on both fixtures, plus offset
+capture and mismatch rejection on `crackme03.elf`.
+To update either pin, change the corresponding checkout `ref` in
+[`python.yml`](.github/workflows/python.yml) to the new full commit SHA and
+review the fixture names and expected test counts in
+[`downstream_ida_pro_mcp.py`](tests/downstream_ida_pro_mcp.py).
 
 ## Acknowledgements
 

@@ -125,6 +125,33 @@ class QtTests(unittest.TestCase):
         self.assertEqual(content._mono.families()[0], "JetBrains Mono")
         self.assertEqual(content._mono.pixelSize(), 21)
 
+    def test_short_signature_fits_on_first_load_and_return_from_project(self):
+        sm, ui = self.sm, self.ui
+        self.dialog.resize(720, 840)
+        sig = sm.Signature([sm.SignatureByte(0x90, False)])
+        result = sm.GeneratedSignature(sig)
+        for _ in range(2):
+            ui.show_signature_result(result, sm.SigMakerSettings())
+            self.app.processEvents()
+            editor = ui._editor
+            for returning in (False, True):
+                if returning:
+                    ui._tabs.setCurrentIndex(2)
+                    self.app.processEvents()
+                    ui._tabs.setCurrentIndex(0)
+                    self.app.processEvents()
+                limit = self.dialog.minimumSizeHint().height() + 24
+                self.assertLessEqual(self.dialog.height(), limit)
+                # Qt can prefer a taller viewport, but hidden tabs must not
+                # increase the preferred height beyond Create's own hint.
+                create = ui._tabs.currentWidget()
+                preferred_extra = create.sizeHint().height() - create.minimumSizeHint().height()
+                self.assertLessEqual(self.dialog.sizeHint().height(), limit + preferred_extra)
+                self.assertEqual(editor._area.verticalScrollBar().maximum(), 0)
+            self.dialog.resize(720, 840)
+            self.app.processEvents()
+            self.assertGreater(editor._area.height(), 240)
+
     def test_corner_tools_clear_pane(self):
         W = self.ui._qt[0]
         tabs = self.ui._tabs

@@ -33,6 +33,7 @@ class _SignatureEditor:
         self.widget = W.QWidget()
         layout = W.QVBoxLayout(self.widget)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
         self._mono = G.QFont(host._mono)
         palette = self.widget.palette()
         dark = (
@@ -49,6 +50,10 @@ class _SignatureEditor:
         self._timer.setSingleShot(True)
         self._timer.setInterval(_SEARCH_DEBOUNCE_MS)
         self._timer.timeout.connect(self._check)
+        # Wait for tab visibility, width and wrapped rows to settle before measuring.
+        self._fit_timer = C.QTimer(self.widget)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self._fit_window)
 
         def row():
             line = W.QHBoxLayout()
@@ -76,8 +81,7 @@ class _SignatureEditor:
         self._area = Scroll()
         self._area.setWidgetResizable(True)
         self._area.setFrameShape(W.QFrame.Shape.NoFrame)
-        self._area.setMinimumHeight(78)
-        self._area.setMaximumHeight(240)
+        self._area.setMinimumHeight(48)
         layout.addWidget(self._area, 1)
         self._pager = W.QWidget()
         pager = W.QHBoxLayout(self._pager)
@@ -190,7 +194,9 @@ class _SignatureEditor:
         elif not self._preview and self._actions.indexOf(self.find) < 0:
             self._actions.insertWidget(self._actions.indexOf(self.copy), self.find)
         self.find.setText("Check uniqueness" if self._preview else "Find matches")
-        rows = self._PREVIEW_SIZE // 16 if self._preview else 3
+        rows = 2 if len(result.signature) <= 32 else 3
+        if self._preview:
+            rows = self._PREVIEW_SIZE // 16
         height = self.output.fontMetrics().lineSpacing() * rows + 14
         self.output.setMaximumHeight(self._max_height if self._preview else height)
         self.output.setMinimumHeight(height)
@@ -267,8 +273,11 @@ class _SignatureEditor:
         self._paint()
         self.fit()
 
-    def fit(self, *, grow_only=False):
-        """Size the floating dialog for the first result or a change of layout."""
+    def fit(self):
+        self._fit_timer.start(0)
+
+    def _fit_window(self):
+        """Fit the visible controls and instruction rows independently of the last tab."""
         window = self.widget.window()
         if not self.groups or not self.widget.isVisible() or not window.layout():
             return
@@ -276,12 +285,9 @@ class _SignatureEditor:
         height = self._grid.minimumSize().height() + 4
         if self._grid.minimumSize().width() > self._area.width():
             height += self._area.horizontalScrollBar().sizeHint().height()
-        height = max(
-            self._area.minimumHeight(), min(height, self._area.maximumHeight())
-        )
-        target = max(380, window.height() + height - self._area.height())
-        if not grow_only or target > window.height():
-            window.resize(window.width(), target)
+        # Limit automatic growth only. Manual resizing can use the whole viewport.
+        extra = max(0, min(height, 240) - self._area.minimumHeight())
+        window.resize(window.width(), window.minimumSizeHint().height() + extra)
 
     def _build(self):
         W, G, C = self._host._qt

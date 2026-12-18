@@ -114,13 +114,26 @@ class SigMakerContent:
 
             self._tabs.setTabBar(TabBar())
             outer.addWidget(self._tabs)
+            # QTabWidget includes hidden pages in its preferred size even with
+            # an Ignored size policy. Windows can reapply that size after show.
+            class SecondaryPage(W.QWidget):
+                def sizeHint(self):
+                    if self.sizePolicy().verticalPolicy() == W.QSizePolicy.Policy.Ignored:
+                        return C.QSize(0, 0)
+                    return super().sizeHint()
+
+                def heightForWidth(self, width):
+                    if self.sizePolicy().verticalPolicy() == W.QSizePolicy.Policy.Ignored:
+                        return 0
+                    return super().heightForWidth(width)
+
             create = W.QWidget()
-            search = W.QWidget()
+            search = SecondaryPage()
             # The hidden match list should not force a tall empty Create page.
             search.setSizePolicy(W.QSizePolicy.Policy.Preferred, W.QSizePolicy.Policy.Ignored)
             self._tabs.addTab(create, "Create")
             self._tabs.addTab(search, "Search")
-            project = W.QWidget()
+            project = SecondaryPage()
             project.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Ignored)
             self._tabs.addTab(project, "Project")
             self._project_page = _ProjectPage(self, project)
@@ -246,6 +259,7 @@ class SigMakerContent:
         return button
 
     def _build_create(self, layout):
+        layout.setSpacing(6)
         W, G, C = self._qt
         actions = W.QHBoxLayout()
         self._source = self._label("")
@@ -470,6 +484,9 @@ class SigMakerContent:
         self._search_edit.returnPressed.connect(lambda: self.run_search(force=True))
 
     def _page_changed(self, index):
+        if index == 2:
+            # Hide unused import/review controls before measuring Project.
+            self._project_page.open()
         policy = self._qt[0].QSizePolicy.Policy
         self._tabs.widget(1).setSizePolicy(
             policy.Preferred, policy.Preferred if index == 1 else policy.Ignored
@@ -480,10 +497,14 @@ class SigMakerContent:
         )
         if index != 2 and self._project_page.busy():
             self._project_page.dismiss()
+        if index == 0 and self._editor is not None:
+            self._editor.fit()
         if index == 2:
             window = self._tabs.window()
-            window.resize(max(window.width(), 680), max(window.height(), 450))
-            self._project_page.open()
+            height = max(window.height(), 450)
+            if self._project_page.choices.isVisibleTo(self._tabs):
+                height = window.minimumSizeHint().height() + 8
+            window.resize(max(window.width(), 680), height)
         if index == 1:
             window = self._tabs.window()
             if window.height() < 350:
@@ -697,8 +718,7 @@ class SigMakerContent:
         self._show_editor(result, settings)
 
     def _show_editor(self, result, settings):
-        first = self._editor is None
-        if first:
+        if self._editor is None:
             self._editor = _SignatureEditor(self)
             self._create_layout.insertWidget(2, self._editor.widget, 1)
         self._rows.hide()
@@ -717,8 +737,7 @@ class SigMakerContent:
         self._editor.widget.show()
         self._refresh_recent()
         self._recent_menu.setVisible(bool(self._recent_menu.menu().actions()))
-        if first or self._generation_context.text():
-            self._editor.fit(grow_only=True)
+        self._editor.fit()
 
     def _refresh_recent(self) -> None:
         if self._recent_tree is None:

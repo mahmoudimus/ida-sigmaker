@@ -31,7 +31,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
 from unittest.mock import MagicMock, patch  # noqa: E402
 
-with patch.dict("sys.modules", {"idaapi": MagicMock(), "idc": MagicMock()}):
+with patch.dict("sys.modules", {"idaapi": MagicMock()}):
     import sigmaker  # noqa: E402
 
 assert sigmaker.SIMD_SPEEDUP_AVAILABLE, (

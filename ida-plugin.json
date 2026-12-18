@@ -3,8 +3,8 @@
     "IDAMetadataDescriptorVersion": 1,
     "plugin": {
         "name": "SigMaker",
-        "entryPoint": "src/sigmaker/__init__.py",
-        "version": "1.17.2",
+        "entryPoint": "plugin.py",
+        "version": "2.0.0-rc.1",
         "idaVersions": [
             "9.0",
             "9.0sp1",
@@ -38,7 +38,7 @@
         "license": "MIT",
         "logoPath": "assets/sigmaker-logo.png",
         "pythonDependencies": [
-            "sigmaker==1.17.2"
+            "sigmaker==2.0.0-rc.1"
         ],
         "urls": {
             "repository": "https://github.com/mahmoudimus/ida-sigmaker",

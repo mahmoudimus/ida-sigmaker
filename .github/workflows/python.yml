@@ -22,26 +22,74 @@ permissions:
     contents: read
 
 jobs:
+    standalone:
+        uses: ./.github/workflows/standalone.yml
+
     hcli-lint:
         runs-on: ubuntu-24.04
         steps:
             - name: Checkout plugin source
-              uses: actions/checkout@v5
+              uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
               with:
                   persist-credentials: false
 
             - name: Validate HCLI plugin archive
               run: |
                   curl -LsSf --retry 3 \
-                    https://github.com/HexRaysSA/ida-hcli/releases/download/v0.18.5/hcli-linux-x86_64-0.18.5 \
+                    https://github.com/HexRaysSA/ida-hcli/releases/download/v0.26.3/hcli-linux-x86_64-0.26.3 \
                     -o /tmp/hcli
-                  echo "b35eb351ce9e706709212604f937118643eee861bf4411bc4cac94217245b277  /tmp/hcli" \
+                  echo "a2065fed59c734dfdcd42a6a9c0e1299d9da6ff447da4d6c081f65e0d2dec48e  /tmp/hcli" \
                     | sha256sum --check
                   chmod 0755 /tmp/hcli
                   curl -LsSf --retry 3 \
                     https://raw.githubusercontent.com/HexRaysSA/plugin-repository/3cee9691f72459c5ac75b028c827016e93e58923/plugin-repository.json \
                     -o /tmp/plugin-repository-v1.json
-                  /tmp/hcli plugin --repo /tmp/plugin-repository-v1.json lint .
+                  # HCLI can exit zero on a manifest validation error.
+                  set -o pipefail
+                  /tmp/hcli plugin --repo /tmp/plugin-repository-v1.json lint . 2>&1 | tee /tmp/hcli-lint.log
+                  grep -Fx 'no recommendations' /tmp/hcli-lint.log
+
+    offscreen-ui:
+        runs-on: ubuntu-24.04
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - package: PySide6-Essentials
+                      binding: PySide6
+                    - package: PyQt5
+                      binding: PyQt5
+        env:
+            QT_QPA_PLATFORM: offscreen
+            PYTHONPATH: src
+        steps:
+            - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+              with:
+                  python-version: "3.11"
+            - name: Install Qt runtime libraries
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0
+            - name: Install isolated Qt binding
+              run: |
+                  python -m venv "$RUNNER_TEMP/qt"
+                  echo "$RUNNER_TEMP/qt/bin" >> "$GITHUB_PATH"
+                  "$RUNNER_TEMP/qt/bin/python" -m pip install "${{ matrix.package }}"
+            - name: Verify UI tests loaded the selected binding
+              run: |
+                  python - <<'PY'
+                  from ${{ matrix.binding }}.QtWidgets import QApplication
+                  from tests import unit_test_qt, unit_test_editor
+                  if unit_test_qt.QApplication is not QApplication or unit_test_editor.W.QApplication is not QApplication:
+                      raise SystemExit("Unexpected or missing Qt binding")
+                  PY
+            - name: Test instruction groups, windows, editor and Project
+              run: >-
+                  python -m unittest tests.unit_test_instruction_groups tests.unit_test_qt
+                  tests.unit_test_editor tests.unit_test_project_qt
 
     unit-tests:
         runs-on: ubuntu-24.04
@@ -56,18 +104,18 @@ jobs:
             PYTHONPATH: ${{ github.workspace }}
         steps:
             - name: "Checkout ${{ github.ref }} ( ${{ github.sha }} )"
-              uses: actions/checkout@v4
+              uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
               with:
                   persist-credentials: false
 
             - name: Set up Python${{ matrix.python-version }}
-              uses: actions/setup-python@v5
+              uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
               with:
                   python-version: ${{ matrix.python-version }}
                   # cache: "pip"
 
             - name: Login to GHCR (only if private)
-              uses: docker/login-action@v3
+              uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
               with:
                   registry: ghcr.io
                   username: ${{ github.actor }}
@@ -86,7 +134,7 @@ jobs:
 
             - name: Cache Docker image
               id: docker-cache
-              uses: actions/cache@v4
+              uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
               with:
                   path: /tmp/docker-cache
                   key: docker-image-${{ runner.os }}-${{ matrix.service }}-${{ hashFiles('docker-compose.yml') }}
@@ -106,8 +154,9 @@ jobs:
                       ulimit -v 2097152
                       set -e
                       pip install coverage tomli
-                      coverage run --branch --source=src --data-file=.coverage.unit -m unittest tests.unit_test_sigmaker tests.unit_test_packaging -v
+                      coverage run --branch --source=src --data-file=.coverage.unit -m unittest tests.unit_test_sigmaker tests.unit_test_packaging tests.unit_test_project tests.unit_test_project_storage tests.unit_test_embedder tests.unit_test_selection -v
                       python -m unittest tests.integration_test_sigmaker -v
+                      python -m unittest tests.integration_test_project -v
                       coverage combine .coverage.unit .coverage.integration.*
                       coverage report -m --fail-under=90
                       coverage xml -o coverage.xml
@@ -117,7 +166,7 @@ jobs:
 
             - name: Upload primary coverage report
               if: matrix.service == 'idapro-tests'
-              uses: codecov/codecov-action@v7
+              uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
               with:
                   files: coverage.xml
                   disable_search: true

@@ -49,12 +49,12 @@ jobs:
                       runs-on: macos-latest
 
         steps:
-            - uses: actions/checkout@v5
+            - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
               with:
                   ref: ${{ github.event.workflow_run.head_sha || github.ref }}
 
             - name: Build wheels
-              uses: pypa/cibuildwheel@v3.4.1
+              uses: pypa/cibuildwheel@8d2b08b68458a16aeb24b64e68a09ab1c8e82084 # v3.4.1
               env:
                   # Build CPython 3.10+ wheels only (as required by project)
                   CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp314-*"
@@ -67,7 +67,7 @@ jobs:
                   output-dir: wheelhouse
                   config-file: "{package}/pyproject.toml"
 
-            - uses: actions/upload-artifact@v4
+            - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: cibw-wheels-${{ matrix.os }}-${{ strategy.job-index }}
                   path: ./wheelhouse/*.whl
@@ -80,7 +80,7 @@ jobs:
             startsWith(github.event.workflow_run.head_branch, 'v'))
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v5
+            - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
               with:
                   ref: ${{ github.event.workflow_run.head_sha || github.ref }}
 
@@ -113,7 +113,7 @@ jobs:
                   twine check dist/*
 
             - name: Upload artifact
-              uses: actions/upload-artifact@v4
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   path: ./dist/*.tar.gz
                   name: cibw-sdist
@@ -135,7 +135,7 @@ jobs:
             id-token: write
         steps:
             - name: Download dist
-              uses: actions/download-artifact@v5
+              uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
               with:
                   # unpacks all CIBW artifacts into dist/
                   pattern: cibw-*
@@ -147,7 +147,7 @@ jobs:
                   ls -shR
               working-directory: dist
 
-            - uses: pypa/gh-action-pypi-publish@release/v1
+            - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
               if: ${{
                   github.repository_owner == 'mahmoudimus' &&
                   (inputs.publish == true ||

@@ -67,6 +67,52 @@ class EditorTests(unittest.TestCase):
         e.widget.show()
         self.app.processEvents()
 
+    def test_grouped_controls_and_instruction_rules(self):
+        e = self.editor
+        e.widget.resize(720, 440)
+        e.detail.click()
+        self.app.processEvents()
+        self.assertGreater(e._area.frameWidth(), 0)
+        self.assertGreater(e._grid.contentsMargins().left(), 0)
+        panel = e._area.widget()
+        image = panel.grab().toImage()
+        y = (e._grid.cellRect(0, 0).bottom() + e._grid.cellRect(1, 0).top()) // 2
+        ratio = image.devicePixelRatio()
+        pixels = [image.pixel(int(x * ratio), int(y * ratio)) for x in range(12, 92)]
+        self.assertGreater(sum(a != b for a, b in zip(pixels, pixels[1:])), 8)
+        self.assertIn("dashed", panel.styleSheet())
+        buttons = list(e.formats.values())
+        for left, right in zip(buttons, buttons[1:]):
+            self.assertEqual(left.geometry().right() + 1, right.x())
+        buttons[-1].click()
+        self.assertEqual([b.isChecked() for b in buttons], [False, False, False, True])
+        checked = buttons[-1].grab().toImage()
+        self.assertEqual(checked.pixelColor(checked.width() // 2, 3), e.widget.palette().highlight().color())
+
+    def test_editor_uses_host_dark_palette_without_changing_it(self):
+        original = self.app.palette()
+        palette = G.QPalette(original)
+        roles = G.QPalette.ColorRole
+        for role, color in (
+            (roles.Window, "#202124"), (roles.WindowText, "#eeeeee"),
+            (roles.Base, "#191919"), (roles.Text, "#eeeeee"),
+            (roles.Highlight, "#873dcc"), (roles.HighlightedText, "#ffffff"),
+        ):
+            palette.setColor(role, G.QColor(color))
+        self.addCleanup(self.app.setPalette, original)
+        self.app.setPalette(palette)
+        editor = self.sm._SignatureEditor(self.host)
+        self.addCleanup(editor.widget.close)
+        self.addCleanup(editor.stop)
+        editor.load(self.result, self.settings)
+        editor.widget.show()
+        self.app.processEvents()
+        self.assertEqual(self.app.palette().highlight(), palette.highlight())
+        self.assertEqual(editor.output.palette().base(), palette.base())
+        selected = next(button for button in editor.formats.values() if button.isChecked())
+        image = selected.grab().toImage()
+        self.assertEqual(image.pixelColor(image.width() // 2, 3), palette.highlight().color())
+
     def test_edit_undo_formats_find(self):
         e = self.editor
         initial = e.text()

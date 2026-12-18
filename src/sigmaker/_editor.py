@@ -33,7 +33,7 @@ class _SignatureEditor:
         self.widget = W.QWidget()
         layout = W.QVBoxLayout(self.widget)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setSpacing(4)
         self._mono = G.QFont(host._mono)
         palette = self.widget.palette()
         dark = (
@@ -41,9 +41,7 @@ class _SignatureEditor:
             < palette.windowText().color().lightness()
         )
         self._good = "#74d7ae" if dark else "#126443"
-        self._accent = "#80c1ff" if dark else "#135da5"
         self._amber = "#ffc271" if dark else "#894600"
-        self._shade = "#493826" if dark else "#fff1d7"
         self.groups = []
         self.cells = []
         self._timer = C.QTimer(self.widget)
@@ -60,6 +58,13 @@ class _SignatureEditor:
             layout.addLayout(line)
             return line
 
+        def divider():
+            rule = W.QFrame()
+            rule.setFixedHeight(1)
+            rule.setStyleSheet("background: palette(mid);")
+            layout.addWidget(rule)
+
+        divider()
         self._top = top = row()
         self.status = W.QLabel()
         self.status.setWordWrap(True)
@@ -80,7 +85,9 @@ class _SignatureEditor:
 
         self._area = Scroll()
         self._area.setWidgetResizable(True)
-        self._area.setFrameShape(W.QFrame.Shape.NoFrame)
+        self._area.setStyleSheet(
+            "QScrollArea {background: palette(base); border: 1px solid palette(mid); border-radius: 5px; padding: 2px;}"
+        )
         self._area.setMinimumHeight(48)
         layout.addWidget(self._area, 1)
         self._pager = W.QWidget()
@@ -104,11 +111,25 @@ class _SignatureEditor:
         tools.addWidget(self.undo)
         tools.addWidget(self.reset)
         choices = row()
+        choices.setSpacing(0)
         self.formats = {}
         self._buttons = W.QButtonGroup(self.widget)
         for fmt, label in _FORMAT_LABELS.items():
             button = self._button(label, lambda fmt=fmt: self._format(fmt))
             button.setCheckable(True)
+            index = len(self.formats)
+            side = "left" if index == 0 else "right" if index == len(_FORMAT_LABELS) - 1 else None
+            corners = (
+                f"border-top-{side}-radius: 4px; border-bottom-{side}-radius: 4px;"
+                if side else ""
+            )
+            button.setStyleSheet(
+                "QPushButton {padding: 4px 10px; background: palette(button); color: palette(button-text);"
+                " border: 1px solid palette(mid);"
+                + ("border-left: none;" if index else "") + corners + "}"
+                "QPushButton:checked {background: palette(highlight); color: palette(highlighted-text);}"
+                "QPushButton:hover, QPushButton:focus {border-color: palette(highlight); text-decoration: underline;}"
+            )
             self._buttons.addButton(button)
             choices.addWidget(button)
             self.formats[fmt] = button
@@ -124,9 +145,13 @@ class _SignatureEditor:
 
         self.output = Output()
         self.output.setReadOnly(True)
+        self.output.setStyleSheet(
+            "QPlainTextEdit {border: 1px solid palette(mid); border-radius: 2px;}"
+        )
         self.output.setFont(self._mono)
         self._max_height = self.output.maximumHeight()
         layout.addWidget(self.output)
+        divider()
         self._actions = actions = row()
         key = G.QKeySequence(G.QKeySequence.StandardKey.Copy)
         native = key.toString(G.QKeySequence.SequenceFormat.NativeText)
@@ -137,7 +162,7 @@ class _SignatureEditor:
         self.copy = self._button("Copy", self._copy)
         self.copy.setStyleSheet(
             "QPushButton {padding: 5px 12px; border-radius: 4px; font-weight: bold; "
-            f"background: {self._accent}; color: palette(window);}}"
+            "background: palette(highlight); color: palette(highlighted-text);}"
             "QPushButton:disabled {background: palette(mid); color: palette(windowText);}"
             "QPushButton:focus, QPushButton:hover {border: 1px solid palette(windowText);}"
         )
@@ -286,8 +311,8 @@ class _SignatureEditor:
         if not self.groups or not self.widget.isVisible() or not window.layout():
             return
         window.layout().activate()
-        height = self._grid.minimumSize().height() + 4
-        if self._grid.minimumSize().width() > self._area.width():
+        height = self._grid.minimumSize().height() + 2 * self._area.frameWidth() + 2
+        if self._grid.minimumSize().width() > self._area.width() - 2 * self._area.frameWidth():
             height += self._area.horizontalScrollBar().sizeHint().height()
         # Limit automatic growth only. Manual resizing can use the whole viewport.
         extra = max(0, min(height, 240) - self._area.minimumHeight())
@@ -299,24 +324,42 @@ class _SignatureEditor:
         detailed = self.detail.isChecked()
         self.cells = []
         self._blocks = []
-        panel = W.QWidget()
+        class Panel(W.QWidget):
+            def paintEvent(self, event):
+                super().paintEvent(event)
+                grid = self.layout()
+                margins = grid.contentsMargins()
+                painter = G.QPainter(self)
+                pen = G.QPen(self.palette().mid().color())
+                pen.setStyle(C.Qt.PenStyle.DotLine)
+                painter.setPen(pen)
+                # Draw between actual rows so compact reflow never leaves stale rules.
+                for row in range(1, grid.rowCount()):
+                    current = grid.cellRect(row, 0)
+                    if current.isEmpty():
+                        continue
+                    y = (grid.cellRect(row - 1, 0).bottom() + current.top()) // 2
+                    painter.drawLine(margins.left(), y, self.width() - margins.right(), y)
+                painter.end()
+
+        panel = Panel()
+        panel.setBackgroundRole(G.QPalette.ColorRole.Base)
         panel.setStyleSheet(
             """
-            QWidget {background-color: transparent;}
+            QLabel {background: transparent; color: palette(text);}
             QPushButton#byte { border: 1px solid palette(mid); border-radius: 4px;
-                               color: palette(text); background: palette(base); padding: 0; }
-            QPushButton#byte:checked { background: SHADE; color: AMBER; border-color: AMBER; }
+                               color: palette(button-text); background: palette(button); padding: 0; }
+            QPushButton#byte:checked { background: palette(base); color: palette(text);
+                                       border: 1px dashed palette(highlight); font-weight: bold; }
             QPushButton#byte:hover, QPushButton#byte:focus, QPushButton#byte[span="true"] {
-                border: 2px solid ACCENT; }
-            QPushButton#mnemonic { border: none; color: ACCENT; font-weight: bold; padding: 0; }
+                border: 2px solid palette(highlight); }
+            QPushButton#mnemonic { border: none; color: palette(link); font-weight: bold; padding: 0; }
             QPushButton#mnemonic:hover, QPushButton#mnemonic:focus { text-decoration: underline; }
-        """.replace("ACCENT", self._accent)
-            .replace("AMBER", self._amber)
-            .replace("SHADE", self._shade)
+            """
         )
         self._grid = grid = W.QGridLayout(panel)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setVerticalSpacing(6)
+        grid.setContentsMargins(5, 2, 5, 2)
+        grid.setVerticalSpacing(8)
         grid.setHorizontalSpacing(12)
         grid.setAlignment(C.Qt.AlignmentFlag.AlignTop)
 
@@ -376,8 +419,8 @@ class _SignatureEditor:
                     f"+{i:02X}   {self._raw[i]:02X}   ·   {group.mnemonic} {', '.join(group.operands)}"
                 )
                 cell.clicked.connect(lambda _=False, i=i: self._click(i))
-                width = max(32, cell.fontMetrics().horizontalAdvance("00") + 12)
-                height = max(30 if detailed else 36, cell.fontMetrics().height() + 6)
+                width = max(28, cell.fontMetrics().horizontalAdvance("00") + 12)
+                height = max(26 if detailed else 28, cell.fontMetrics().height() + 6)
                 cell.setFixedSize(width, height)
                 line.addWidget(cell)
                 self.cells.append(cell)
@@ -421,6 +464,8 @@ class _SignatureEditor:
         while self._grid.count():
             self._grid.takeAt(0)
         width = self._area.width() - self._area.verticalScrollBar().sizeHint().width()
+        margins = self._grid.contentsMargins()
+        width -= margins.left() + margins.right() + 2 * self._area.frameWidth()
         used = 0
         for block in self._blocks:
             size = block.minimumSizeHint().width()

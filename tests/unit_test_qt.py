@@ -312,6 +312,40 @@ class QtTests(unittest.TestCase):
         self.assertFalse(editor._timer.isActive())
         self.assertIsNone(sm.SigMakerDialog.shown())
 
+    def test_generate_menu_hit_area(self):
+        W, _, C = self.ui._qt
+        button = self.ui._generate
+        self.dialog.resize(720, 400)
+        for label in ("From xrefs", "Generate at cursor", "Shortest unique in selection"):
+            button.setText(label)
+            self.app.processEvents()
+            option = W.QStyleOptionToolButton()
+            button.initStyleOption(option)
+            menu = button.style().subControlRect(
+                W.QStyle.ComplexControl.CC_ToolButton, option,
+                W.QStyle.SubControl.SC_ToolButtonMenu, button,
+            )
+            self.assertTrue(button.rect().contains(menu))
+            self.assertGreaterEqual(menu.width(), 22)
+            self.assertLessEqual(abs(menu.center().y() - button.rect().center().y()), 1)
+            self.assertGreaterEqual(button.width() - menu.width(), button.fontMetrics().horizontalAdvance(label) + 12)
+
+        opened = []
+
+        def close_menu():
+            opened.append(True)
+            C.QTimer.singleShot(0, button.menu().close)
+
+        button.menu().aboutToShow.connect(close_menu)
+        clicks = []
+        button.clicked.connect(lambda: clicks.append(True))
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton, pos=menu.center())
+        self.assertEqual(opened, [True])
+        self.assertFalse(clicks)
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton, pos=button.rect().center())
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual(opened, [True])
+
     def test_mapped_data_defaults_to_xrefs_unless_selected(self):
         api, ui = self.sm.idaapi, self.ui
         with (

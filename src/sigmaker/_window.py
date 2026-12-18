@@ -275,6 +275,22 @@ class SigMakerContent:
         actions.addWidget(self._recent_menu)
         self._generate = W.QToolButton()
         self._generate.setPopupMode(W.QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        # Keep the menu inside the same frame even on macOS, where the
+        # native split button draws a separate, baseline-aligned arrow.
+        self._generate.setStyleSheet("""
+            QToolButton {
+                background: palette(button); color: palette(button-text);
+                border: 1px solid palette(mid); border-radius: 4px;
+                padding: 2px 29px 2px 6px;
+            }
+            QToolButton:hover, QToolButton:focus { border-color: palette(highlight); }
+            QToolButton:pressed { background: palette(midlight); }
+            QToolButton::menu-arrow { width: 10px; height: 8px; }
+            QToolButton::menu-button {
+                subcontrol-origin: padding; subcontrol-position: right center;
+                width: 23px; border-left: 1px solid palette(mid);
+            }
+        """)
         menu = W.QMenu(self._generate)
         self._generate.setMenu(menu)
         self._selection_range = None

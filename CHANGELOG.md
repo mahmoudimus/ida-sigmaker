@@ -2,7 +2,7 @@
 
 All notable user-visible changes to this plugin are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [2.0.0-rc.1] - Pending
+## [2.0.0-rc.1] - 2026-12-19
 
 See the [migration guide](docs/migration-v2.md) for shortcut mappings,
 script compatibility and rollback, and the [README](README.md) for setup.
@@ -35,6 +35,12 @@ script compatibility and rollback, and the [README](README.md) for setup.
 - Project and batch search accept double-quoted names such as `"Player::~Player" = 48 8B ? 90`. Project preserves the original name across builds and offers `ida.cfg` guidance when the destination IDB rejects a character.
 - Edit wildcards by byte, range or instruction. Compact groups follow IDA's instruction boundaries. Enable **Show operands** for disassembly rows and operand highlighting. Double-click an offset to jump to the source, use **Ctrl+Z** to undo, or **Reset** to restore the generated mask.
 - Live checks report whether an edit still identifies the original address. **Find matches** opens the edited pattern in Search and preserves the original segment for scoped signatures.
+
+### Fixed
+
+- Dark CSS themes that leave Qt’s underlying palette light (such as `dp701` and older IDA themes on Windows) no longer produce white Project cards, white alternating table rows, or light-grey tool buttons. Controls and cards derive matching colors from the dialog’s effective theme without modifying IDA’s palette.
+- **From cross-references** now copies searchable segments in cancellable 4 MiB chunks and shows `Loading searchable segments...` with MiB progress immediately instead of blocking before the wait box appears.
+- **Settings…** and **Wildcardable Operands** are now theme-aware Qt dialogs (with a compact two-column operand grid). Both **Settings…** and **About…** (plus their button tooltips) display whether SIMD speedups are enabled, disabled (with diagnostic tooltip), or unavailable.
 
 ## [1.17.2] - 2026-12-16
 

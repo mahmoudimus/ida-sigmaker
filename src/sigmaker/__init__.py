@@ -36,7 +36,7 @@ _IDA_IS_IDAQ = getattr(idaapi, "is_idaq", None)
 _IDA_WARNING = getattr(idaapi, "warning", None)
 
 __author__ = "mahmoudimus"
-__version__ = "2.0.0-rc.1"
+__version__ = "2.0.0-rc.2"
 
 PLUGIN_NAME: str = "Signature Maker (py)"
 PLUGIN_VERSION: str = __version__

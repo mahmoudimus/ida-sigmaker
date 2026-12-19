@@ -2,6 +2,13 @@
 
 All notable user-visible changes to this plugin are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.0-rc.2] - 2026-12-19
+
+### Added
+
+- Added `@OshidaBCF` to the **About** dialog shoutouts for testing large databases and dark themes.
+- Added screenshots for the disassembly right-click context menu, **Generate** dropdown menu, **Settings**, **Wildcardable Operands**, and **About** dialogs in the README.
+
 ## [2.0.0-rc.1] - 2026-12-19
 
 See the [migration guide](docs/migration-v2.md) for shortcut mappings,

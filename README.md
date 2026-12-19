@@ -8,27 +8,45 @@ and use **Project** to review names before applying them to a new database.
 The standalone plugin runs on Windows, macOS and Linux with IDAPython and
 no third-party dependencies.
 
-**2.0.0-rc.1** · [Try the release candidate](#quickstart) ·
-[Upgrading from 1.x](docs/migration-v2.md) · [Changelog](CHANGELOG.md)
+> [!NOTE]
+> **SigMaker 2.0.0-rc.1** is a major release candidate. New since 1.17.2 ([`v1.17.2...v2.0.0-rc.1`](https://github.com/mahmoudimus/ida-sigmaker/compare/v1.17.2...v2.0.0-rc.1)):
+>
+> - **Unified Create, Search and Project window** — replaces the old modal launcher with one floating Qt window; opening or switching tabs leaves the clipboard untouched, and **Ctrl-Alt-F** opens Search directly
+> - **Interactive instruction-grouped editor** — groups bytes by instruction, toggles wildcards by byte, range or instruction with **Ctrl+Z** undo and **Reset**, shows optional disassembly operands, and performs live uniqueness checks
+> - **Cross-build signature projects** — save named signatures in the IDB or JSON, import from another closed, trusted `.i64` via optional IDALib, resolve in a cancellable background worker with cached segment reads, and review matches before applying renames or exporting a standalone IDAPython script
+> - **Expanded selection and function modes** — shortest unique in selection, unique from selection start, bounded 128-byte previews for selections over 512 bytes, **From function entry**, and per-chunk **Entire function** signatures
+> - **Theme-aware Qt dialogs and SIMD visibility** — **Settings…** and the compact two-column **Wildcardable Operands** dialog are now Qt dialogs; **Settings…** and **About…** (plus their button tooltips) display whether SIMD speedups are enabled, disabled (with diagnostic tooltip), or unavailable
+> - **QSS dark-theme support and cancellable xref loading** — dark CSS themes that leave Qt's underlying palette light (such as `dp701` and older IDA themes on Windows) render cleanly without modifying IDA's palette, and **From cross-references** copies searchable segments in cancellable 4 MiB chunks with immediate MiB progress
+>
+> **Compatibility:** Public Python generation, search and formatting APIs, all four output formats, and the standalone `class Profiler:` embedder boundary remain compatible with **1.17.2**. Headless search still defaults to silent progress.
+>
+> **Breaking changes:** **Ctrl-Alt-S** (`pysigmaker:show`) now opens or focuses the floating window instead of a modal form (assign a shortcut to `pysigmaker:create_cursor` for one-step generation and copy), and manual installs must use the assembled `sigmaker.py` from releases or `tools/build_standalone.py` rather than copying `src/sigmaker/__init__.py` alone. See [Upgrading from 1.x](docs/migration-v2.md) and [CHANGELOG.md](CHANGELOG.md).
+>
+> **SigMaker 2.0.0-rc.1** runs on **IDA Pro 9.0–10.0** (Windows, macOS, and Linux).
+
+[Download v2.0.0-rc.1](https://github.com/mahmoudimus/ida-sigmaker/releases/tag/v2.0.0-rc.1) ·
+[Quickstart](#quickstart) ·
+[Upgrading from 1.x](docs/migration-v2.md) ·
+[Changelog](CHANGELOG.md)
 
 ![Create showing instruction operands and the editable signature](assets/ux/create.png)
 
 ## Quickstart
 
-To test [PR #106](https://github.com/mahmoudimus/ida-sigmaker/pull/106),
-use the standalone plugin. The latest stable download and HCLI install target
-published releases. You can skip PyPI entirely for this test.
+Try the [v2.0.0-rc.1 prerelease](https://github.com/mahmoudimus/ida-sigmaker/releases/tag/v2.0.0-rc.1)
+using the standalone plugin. Stable downloads and HCLI installs still target the
+latest non-prerelease release.
 
-1. Sign in to GitHub and open the **ida-sigmaker tests** run for the latest
-   PR commit under [Actions](https://github.com/mahmoudimus/ida-sigmaker/actions/workflows/python.yml).
-   Download **sigmaker-standalone** under **Artifacts** and extract `sigmaker.py`.
-   You can also [build it locally](#build-from-source) from the PR checkout.
+1. Download `sigmaker.py` from the
+   [v2.0.0-rc.1 release](https://github.com/mahmoudimus/ida-sigmaker/releases/tag/v2.0.0-rc.1)
+   (or [build it locally](#build-from-source)).
 2. Close IDA. If HCLI manages your plugin, use a separate IDA user directory
-   for the test. Otherwise, move any existing manual copy out of the
+   for testing. Otherwise, move any existing manual copy out of the
    [plugins directory](#need-to-find-your-plugin-directory). Copy the new
-   `sigmaker.py` into the test plugins directory and restart IDA.
+   `sigmaker.py` into the plugins directory and restart IDA.
 3. Open a copy of your database. Place the cursor on an instruction with no selection and
-   press **Ctrl-Alt-S**. Hover over **Settings…** to verify **2.0.0-rc.1**.
+   press **Ctrl-Alt-S**. Open **About…** or **Settings…** (or hover over either button)
+   to verify **2.0.0-rc.1** and SIMD status.
 4. In **Create**, click **Generate at cursor**. Click a byte to toggle a
    wildcard, then choose **Find matches**. Double-click a result to jump to it.
    Return to **Create** and click **Copy** to copy the edited pattern.

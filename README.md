@@ -22,6 +22,8 @@ no third-party dependencies.
 >
 > **Breaking changes:** **Ctrl-Alt-S** (`pysigmaker:show`) now opens or focuses the floating window instead of a modal form (assign a shortcut to `pysigmaker:create_cursor` for one-step generation and copy), and manual installs must use the assembled `sigmaker.py` from releases or `tools/build_standalone.py` rather than copying `src/sigmaker/__init__.py` alone. See [Upgrading from 1.x](docs/migration-v2.md) and [CHANGELOG.md](CHANGELOG.md).
 >
+> **Staying on 1.17.2:** we recommend **2.0.0-rc.1** — the interactive editor, dedicated Search tab, cross-build Projects, theme-aware Qt dialogs, and immediate xref progress make day-to-day signature work much smoother while keeping the core engine and API compatible. If you still want the old modal launcher or need to pin 1.x, grab `sigmaker.py` from the [v1.17.2 release](https://github.com/mahmoudimus/ida-sigmaker/releases/tag/v1.17.2) (and `pip install "sigmaker==1.17.2"` in IDA's Python environment for the matching optional SIMD wheel; HCLI also continues to serve 1.x until 2.0.0 leaves prerelease). See [Roll back](docs/migration-v2.md#roll-back) for switching back after trying 2.0.0-rc.1.
+>
 > **SigMaker 2.0.0-rc.1** runs on **IDA Pro 9.0–10.0** (Windows, macOS, and Linux).
 
 [Download v2.0.0-rc.1](https://github.com/mahmoudimus/ida-sigmaker/releases/tag/v2.0.0-rc.1) ·

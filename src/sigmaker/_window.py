@@ -257,6 +257,8 @@ class SigMakerContent:
         credits.addWidget(W.QLabel("<b>Shoutouts</b>"), 0, 0, 1, 2)
         credits.addWidget(link("@AceSLS", "https://github.com/AceSLS"), 1, 0)
         credits.addWidget(W.QLabel("Thanks for all the testing!"), 1, 1)
+        credits.addWidget(link("@OshidaBCF", "https://github.com/OshidaBCF"), 2, 0)
+        credits.addWidget(W.QLabel("Thanks for testing on large IDBs and themes!"), 2, 1)
         layout.addLayout(credits)
 
         buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok)

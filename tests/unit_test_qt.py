@@ -243,13 +243,19 @@ class QtTests(unittest.TestCase):
             "https://mahmoudimus.com",
             "https://github.com/mahmoudimus/ida-sigmaker",
             "https://github.com/AceSLS",
+            "https://github.com/OshidaBCF",
         ):
             self.assertIn(f'href="{url}"', links)
         self.assertIn("@AceSLS", links)
+        self.assertIn("@OshidaBCF", links)
         self.assertIn("Shoutouts", text)
         self.assertNotIn("Tester", text)
         self.assertNotIn("Contribution", text)
         self.assertIn("Thanks for all the testing!", [label.text() for label in labels])
+        self.assertIn(
+            "Thanks for testing on large IDBs and themes!",
+            [label.text() for label in labels],
+        )
         self.assertIn("SIMD", text)
         self.assertTrue("Enabled" in text or "Unavailable" in text or "Disabled" in text)
         self.assertIn("SIMD", about.toolTip())

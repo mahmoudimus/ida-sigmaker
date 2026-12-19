@@ -255,6 +255,8 @@ copies your preferred format. To assign your own shortcut, find **Signature
 at cursor** (`pysigmaker:create_cursor`) in IDA's shortcut editor. It has no
 default binding.
 
+![Disassembly right-click context menu showing the SigMaker submenu](assets/ux/context-menu.png)
+
 On **Create**, the main button uses the active selection first, then
 references for a data item or the cursor address for code. Use the arrow
 beside it to run a different mode. Selecting a range defaults to **Entire

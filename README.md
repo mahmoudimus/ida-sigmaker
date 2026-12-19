@@ -1,20 +1,69 @@
-# Signature Maker Plugin for IDA Pro 9.0+
+# SigMaker for IDA Pro 9.0+
 
 <img src="https://github.com/mahmoudimus/ida-sigmaker/blob/main/assets/sigmaker-logo.png?raw=true" width="104px" height="100px" alt="Magnifying glass with the word 'sigmaker' and a cross-hair over the 'A' in sigmaker" /> [![ida-sigmaker tests](https://github.com/mahmoudimus/ida-sigmaker/actions/workflows/python.yml/badge.svg)](https://github.com/mahmoudimus/ida-sigmaker/actions/workflows/python.yml) [![coverage](https://codecov.io/gh/mahmoudimus/ida-sigmaker/branch/main/graph/badge.svg)](https://codecov.io/gh/mahmoudimus/ida-sigmaker)
 
-An IDA Pro 9.0+ zero-dependency cross-platform signature maker plugin with optional SIMD (e.g. AVX2/NEON/SSE2) speedups that works on macOS, Linux, and Windows. SigMaker includes processor-aware operand wildcarding for x86, x64, ARM, and MIPS binaries. The primary goal of this plugin is to work with future versions of IDA without needing to compile against the IDA SDK, while allowing easier community contributions.
+SigMaker turns instructions or selected bytes into a signature you can search
+for in another build. Edit wildcards in **Create**, check matches in **Search**
+and use **Project** to review names before applying them to a new database.
+The standalone plugin runs on Windows, macOS and Linux with IDAPython and
+no third-party dependencies.
 
-Background reading on [mahmoudimus.com](https://mahmoudimus.com):
+**2.0.0-rc.1** · [Try the release candidate](#quickstart) ·
+[Upgrading from 1.x](docs/migration-v2.md) · [Changelog](CHANGELOG.md)
 
-- [IDA Pro and Cython: super-charging the work-horse of reverse engineering](https://mahmoudimus.com/blog/2025/08/ida-pro-and-cython-super-charging-the-work-horse-of-reverse-engineering/): how the optional SIMD speedups were built.
-- [Growing a unique function signature without rescanning the binary](https://mahmoudimus.com/blog/2026/05/growing-a-unique-function-signature-without-rescanning-the-binary/): the search algorithm, with interactive visualizations.
-- [How do you know your Cython hot loop is fast enough?](https://mahmoudimus.com/blog/2026/05/how-do-you-know-your-cython-hot-loop-is-fast-enough/): how I confirmed those kernels are already optimal (memory-bound, not compute-bound).
+![Create showing instruction operands and the editable signature](assets/ux/create.png)
+
+## Quickstart
+
+To test [PR #106](https://github.com/mahmoudimus/ida-sigmaker/pull/106),
+use the standalone plugin. The latest stable download and HCLI install target
+published releases. You can skip PyPI entirely for this test.
+
+1. Sign in to GitHub and open the **ida-sigmaker tests** run for the latest
+   PR commit under [Actions](https://github.com/mahmoudimus/ida-sigmaker/actions/workflows/python.yml).
+   Download **sigmaker-standalone** under **Artifacts** and extract `sigmaker.py`.
+   You can also [build it locally](#build-from-source) from the PR checkout.
+2. Close IDA. If HCLI manages your plugin, use a separate IDA user directory
+   for the test. Otherwise, move any existing manual copy out of the
+   [plugins directory](#need-to-find-your-plugin-directory). Copy the new
+   `sigmaker.py` into the test plugins directory and restart IDA.
+3. Open a copy of your database. Place the cursor on an instruction with no selection and
+   press **Ctrl-Alt-S**. Hover over **Settings…** to verify **2.0.0-rc.1**.
+4. In **Create**, click **Generate at cursor**. Click a byte to toggle a
+   wildcard, then choose **Find matches**. Double-click a result to jump to it.
+   Return to **Create** and click **Copy** to copy the edited pattern.
+
+![The default compact editor groups bytes by instruction](assets/ux/compact.png)
+
+Turn on **Show operands** for the expanded view at the top of this page.
+SigMaker remembers your choice.
+
+## Compatibility with 1.x
+
+The [public Python API](#stability-contract), default signature generation
+and four output formats remain compatible. The interactive workflow changed.
+
+- **Ctrl-Alt-S** still launches SigMaker. The old dialog is now a floating
+  window. Opening or focusing it leaves the clipboard unchanged. Macros
+  that confirmed the old dialog after `pysigmaker:show` need updating.
+- For one-step generation and copying, right-click in disassembly and choose
+  **SigMaker → Signature at cursor**. Assign a shortcut to
+  `pysigmaker:create_cursor` in IDA if you want one.
+- **Ctrl-Alt-F** is new. It focuses **Search** when the window is open and
+  opens a compact search dialog when the window is closed.
+
+If you embed SigMaker, keep using the [standalone file or Python package](#gui-and-headless-embedding).
+The generated file preserves the `class Profiler:` boundary for hosts that
+extract the engine. See the [migration guide](docs/migration-v2.md) for
+action IDs, settings and rollback.
 
 ## Table of contents
 
+- [Quickstart](#quickstart)
+- [Compatibility with 1.x](#compatibility-with-1x)
 - [Installation](#installation)
   - [Quick Install](#quick-install)
-  - [From Releases](#from-releases)
+  - [Build from source](#build-from-source)
   - [Install with hcli](#install-with-hcli)
   - [Need to find your plugin directory?](#need-to-find-your-plugin-directory)
   - [Where and what is my default user directory?](#where-and-what-is-my-default-user-directory)
@@ -25,6 +74,7 @@ Background reading on [mahmoudimus.com](https://mahmoudimus.com):
 - [Usage](#usage)
   - [Finding XREFs](#finding-xrefs)
   - [Signature searching](#signature-searching)
+  - [Carry names across builds with Project](#carry-names-across-builds-with-project)
   - [Signature Configuration](#signature-configuration)
 - [Performance](#performance)
   - [Benchmarks](#benchmarks)
@@ -42,23 +92,30 @@ Background reading on [mahmoudimus.com](https://mahmoudimus.com):
 
 ## Installation
 
-sigmaker's main value proposition is its cross-platform (Windows, macOS, Linux) Python 3 support. It uses zero third party dependencies, making the code both portable and easy to install.
+For the release candidate, follow the [quickstart](#quickstart).
+Quick Install and HCLI below cover stable releases.
 
 ### Quick Install
 
-- Copy [`src/sigmaker/__init__.py`](./src/sigmaker/__init__.py) into the /plugins/ folder to the plugin directory!
-- Rename it to `sigmaker.py`
-- *OPTIONALLY*, if you would like `SIMD` speedups, just `pip install sigmaker`
-- Restart IDA Pro.
+1. Download [`sigmaker.py`](https://github.com/mahmoudimus/ida-sigmaker/releases/latest/download/sigmaker.py) from the latest release.
+2. Copy it to your IDA Pro plugins directory.
+3. Optionally, run `pip install sigmaker` in IDA’s Python environment for SIMD speedups.
+4. Restart IDA Pro.
 
-### From Releases
+### Build from source
 
-- Download the latest conveniently renamed `sigmaker.py` release from the [Releases page](https://github.com/mahmoudimus/ida-sigmaker/releases)
-- Copy it to your IDA Pro plugins directory
-- *OPTIONALLY*, if you would like `SIMD` speedups, just `pip install sigmaker`
-- Restart IDA Pro
+Check out the revision you want to test. For PR #106, use the
+[`diff/sigmaker-ux` branch](https://github.com/mahmoudimus/ida-sigmaker/tree/diff/sigmaker-ux).
+Run this command from the repository root with Python 3.10 or newer.
 
-That's it!
+```bash
+python tools/build_standalone.py
+```
+
+Copy the resulting `dist/sigmaker.py` to your IDA Pro plugins directory and
+restart IDA. To choose another output path, pass it as an argument, for example
+`python tools/build_standalone.py build/sigmaker.py`. The builder uses only the
+standard library. Copying `src/sigmaker/__init__.py` alone leaves out the UI modules.
 
 ### Install with hcli
 
@@ -101,12 +158,14 @@ Default location:
 
 ## SIMD Speedups
 
-An HCLI install pulls in the matching `sigmaker` wheel automatically. For a
-manual or standalone `sigmaker.py` install, run `pip install sigmaker` in
+HCLI installs the matching `sigmaker` wheel automatically for stable releases.
+For a manual install of a stable release, run `pip install sigmaker` in
 IDA's Python environment. On supported Windows, Linux, and macOS systems, pip
 selects the wheel for the active CPython version and architecture. SigMaker
-uses the extension automatically when it is available and shows its status in
-the top-right menu bar:
+uses the extension automatically when available. In 2.0, hover over
+**Settings…** to see the loaded version and either **SIMD** or **no SIMD**.
+For the release candidate, you can keep using the pure Python fallback
+until a matching wheel is published.
 
 ### Compatibility and updates
 
@@ -135,14 +194,6 @@ dialog outside the graphical plugin. An absent extension is bypassed silently;
 a discovered stale or incompatible extension is logged, then bypassed
 automatically.
 
-### SIMD Enabled
-
-![](./assets/simd_enabled.png)
-
-### No SIMD Speedups
-
-![](./assets/no_simd_speedup.png)
-
 ## Requirements
 
 - IDA Pro 9.0+
@@ -168,27 +219,96 @@ decoding rather than processor mocks alone.
 
 ## What is a "sigmaker"?
 
-Sigmaker stands for "signature maker." It enables users to create unique binary pattern signatures that can identify specific addresses or routines within a binary, even after the binary has been updated.
-
-In malware analysis or binary reverse engineering, a common challenge is pinpointing an important address, such as a function or global variable. However, when the binary is updated, all the effort spent identifying these locations can be lost if their addresses change.
-
-To preserve this work, reverse engineers take advantage of the fact that most programs do not change drastically between updates. While some functions or data may be modified, much of the binary remains the same. Most often, previously identified addresses are simply relocated. This is where `sigmaker` comes in.
-
-Sigmaker lets you create unique patterns to track important parts of a program, making your analysis more resilient to updates. By generating signatures for specific functions, data references, or other critical locations, you can quickly relocate these points in a new version of the binary, saving time and effort in future reverse engineering tasks.
+SigMaker stands for “signature maker.” A signature is a sequence of bytes with optional wildcards. For example,
+`E8 ? ? ? ? 48 89 C7` lets the four bytes after `E8` vary. This can help
+you find the same code after a rebuild changes a call target. Check the
+matches in each build before relying on the result.
 
 ## Usage
 
-In disassembly view, select a line you want to generate a signature for, and press
-**CTRL+ALT+S**:
-![](./assets/gen_signature.png)
+Press **Ctrl-Alt-S** or choose **Edit → Plugins → Signature Maker (py)** to
+open or focus SigMaker. Opening the window leaves the clipboard unchanged.
 
-*OR* *Right-Click* and select *SigMaker*:
-![](./assets/right_click.png)
+For one-step generation, choose **SigMaker → Signature at cursor** in the
+disassembly context menu. This prints the result in IDA's Output window and
+copies your preferred format. To assign your own shortcut, find **Signature
+at cursor** (`pysigmaker:create_cursor`) in IDA's shortcut editor. It has no
+default binding.
 
-The generated signature will be printed to the output console, **as well as copied to the clipboard**:
-![](./assets/output_sig.png)
+On **Create**, the main button uses the active selection first, then
+references for a data item or the cursor address for code. Use the arrow
+beside it to run a different mode. Selecting a range defaults to **Entire
+selection**. The button repeats your chosen selection mode until the range
+changes.
 
-___
+| Mode | What it generates |
+| --- | --- |
+| **At cursor** | A pattern starting at the cursor that grows until unique. |
+| **Shortest unique in function** | The shortest unique pattern in the entry chunk. The editor shows its offset from the function entry. If no pattern qualifies, SigMaker tries cross-references. |
+| **From function entry** | A pattern starting at the function entry that grows until unique, without leaving the entry chunk. |
+| **Entire function** | A full-length pattern for each function chunk, even if a shorter prefix is unique. |
+| **From cross-references** | Signatures for instructions that reference the cursor address. |
+| **Entire selection** | A pattern covering every selected byte, even if a shorter prefix is unique. |
+| **Shortest unique in selection** | A unique pattern anywhere within the range. The editor shows its offset from the selection start. |
+| **Unique from selection start** | A pattern that grows from the first selected byte until unique, staying inside the selection. |
+
+For **Entire selection** above 512 bytes, Create previews the first 128 bytes
+and leaves the clipboard unchanged. **Unchecked** means SigMaker has not
+searched for the pattern. Choose **Check uniqueness** to search for the full
+pattern, **Copy all** to copy it, or **Export…** to save it in the displayed
+format. IDA's **Copy selection as signature** command still targets the full
+range.
+
+For **Entire function**, place the cursor anywhere inside the function.
+If IDA defines a single chunk, SigMaker copies the pattern in your preferred
+format. A full-length pattern can still match multiple locations.
+
+For a **Split function**, the selector above the editor lists the entry chunk
+first, then the other chunks in address order. A gap can contain unrelated
+code, so SigMaker never joins the chunks or fills the gap with wildcards.
+It prints each pattern in Output and leaves the clipboard unchanged.
+Switching chunks preserves your wildcard edits. **Copy**, **Find matches**
+and **Add to project** use only the selected chunk. A shared tail can belong
+to several functions, so a match there does not identify a unique owner.
+
+The **Search** tab keeps its matches separate, so you can return to **Create**
+without losing the generated signature.
+
+When a window opens, SigMaker uses the IDA disassembly view’s monospace font
+for signatures, addresses and symbols. If the view or font is unavailable,
+it tries JetBrains Mono, Cascadia Mono, IBM Plex Mono, Menlo, Consolas and
+the system monospace font, in that order. No font installation is required.
+
+The editor opens in compact view. Each group starts with the instruction
+mnemonic and its hexadecimal offset from the signature start. **Show operands**
+switches to one instruction per line. SigMaker remembers that choice.
+IDA supplies the instruction boundaries, including the ARM or Thumb mode at
+each address. Data and incomplete instructions appear as raw bytes.
+Long signatures wrap between instructions. **Previous** and **Next**
+page through long editable signatures without changing which bytes are copied.
+
+| Interaction | Result |
+| --- | --- |
+| Click a byte | Toggle between its original value and a wildcard. |
+| Shift-click a second byte | Wildcard the inclusive range, or restore it if all its bytes are wildcards. |
+| Click a mnemonic | Apply the same rule to the entire instruction. |
+| Hover over an operand in expanded view | Highlight known encoding bytes. Several operands can share one byte. Unmapped operands have no highlight. |
+| Double-click an offset | Jump to that address in IDA. |
+| **Undo** or **Ctrl+Z** | Undo one edit. |
+| **Reset** | Restore the original wildcard mask. |
+
+Changes affect only the working signature. Choose an output format and click
+**Copy** to put the full edited text on the clipboard. **Recent** keeps the
+original generated signatures, including results from **Signature at cursor** while
+the window was closed.
+
+After an edit, the quick check stops at the second match. **2+ matches**
+means the pattern is ambiguous. Use **Find matches** for the full count and
+addresses. Use an explicit check for patterns with fewer than four fixed
+bytes, signatures over 512 bytes, or databases over 512 MiB. Keep at
+least one byte fixed. A segment-scoped
+check stays anchored to the signature's original segment. Uniqueness in
+one database does not establish uniqueness in another build.
 
 | Signature type | Example preview |
 | --- | ----------- |
@@ -197,24 +317,29 @@ ___
 | C Byte Array Signature + String mask | `\xE8\x00\x00\x00\x00\x45\x33\xF6\x66\x44\x89\x34\x33 x????xxxxxxxx` |
 | C Raw Bytes Signature + Bitmask | `0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xF6, 0x66, 0x44, 0x89, 0x34, 0x33  0b1111111100001` |
 
-___
-
 ### Finding XREFs
 
-Generating code Signatures by data or code xrefs and finding the shortest ones is also supported:
-![](./assets/xref_search.png)
-
-___
+Place the cursor on the target address and choose **From cross-references** from the
+**Create** menu. SigMaker lists the shortest signatures for references to that
+address. Select a row to copy its signature with the copy button, or double-click
+the row to jump to the reference.
 
 ### Signature searching
 
-Searching for Signatures works for supported formats:
+[View the Search tab and match list](assets/ux/search.png)
 
-![](./assets/sig_search.png)
+Press **Ctrl-Alt-F** to focus the **Search** tab. If the floating window is
+closed, this shortcut opens a compact search dialog. Paste a signature in any
+of the four formats above and press **Enter**. Enable **Current segment only**
+to restrict matches to the segment containing the cursor.
 
-It also supports nibble wildcard searches such as `48 4? ?F 90`:
+SigMaker searches after a short pause when the pattern has at least four
+fully specified bytes and the database segments total at most 512 MiB.
+Press **Enter** to search immediately in any database. Editing the pattern
+or changing the scope clears stale matches.
+Double-click a match or select it and press **Enter** to jump to its address.
 
-![](./assets/nibble_wildcard_search.png)
+You can use nibble wildcards such as `48 4? ?F 90`.
 
 Nibble wildcard search works with or without the optional SIMD speedups. Without
 the speedup wheel, SigMaker finds the longest exact-byte run with the standard
@@ -222,31 +347,99 @@ library's C-speed byte search and verifies the remaining nibble masks in Python.
 The pattern must therefore contain at least one exact byte, and patterns whose
 best exact run is very common can be substantially slower without SIMD.
 
-Just enter any string containing your Signature, it will automatically try to figure out what kind of Signature format is being used:
+### Carry names across builds with Project
 
-![](./assets/smart_format_sig_search.png)
+[Project table](assets/ux/project.png) · [Import preview](assets/ux/import.png) · [Rename review](assets/ux/rename.png)
 
-Currently, all output formats you can generate are supported.
+1. On **Create**, choose **Add to project…** to name the edited signature.
+   Or open **Project → Named table…** and enter one line per signature,
+   such as `Game::Player::Tick = 48 8B ? 90`. In a table, use
+   [double quotes](#input-format) for complex names such as
+   `"Player::~Player" := 48 8B ? 90`. In **Add to project…**, enter the name directly.
+2. **Save to IDB** stores the working project in the open database.
+   **Export JSON…** writes a portable copy without updating the IDB.
+   Unsaved session changes disappear when you close the database.
+3. Open the new build and choose **Import JSON…** or **Import from another IDB…**.
+   Review the matches across the entire open database. **Import into session**
+   replaces the working project and leaves IDB storage and names unchanged.
+   Use **Resolve all** to refresh matches after editing the database.
+4. Choose **Review renames…** and compare **Match** with **Rename at**.
+   **Matched address** (the default) names the first byte of the match.
+   Choose **Containing function** to name the function entry instead. In the
+   [example](assets/ux/rename.png), `Player::Tick` matches at `0x140001012`,
+   two bytes past the entry at `0x140001010`. A match outside a function or in a shared tail with
+   multiple owners cannot identify a single function. Both modes require a
+   unique match. Changing modes clears your selections and the override.
+   Check each destination before selecting it. Duplicate names, conflicting
+   destinations and names already in use block renaming. Replacing user names
+   requires enabling the override and selecting each replacement individually.
+5. **Apply** rechecks the plan before writing names. If IDA rejects a rename,
+   SigMaker stops and reports the count. Earlier changes remain in place.
+   **Preview IDAPython…** lets you export the selected changes as a standalone
+   script for the reviewed input. The script checks the input digest, matches,
+   rename destinations and names before writing. Exporting it runs no renames.
 
-Match(es) of your signature will be printed to console alongside the containing function name:
+Project reads small sections of the database on IDA's main thread and scans
+the copied bytes in a Qt worker. No separate Taskr installation is required.
+In **Settings → Project cache (MiB, 0 = off)**, choose how many MiB of segment
+bytes Project may retain after a complete scan. The default is **128 MiB**.
+Set **0** to disable caching. Lowering the limit drops snapshots that no
+longer fit. Closing the window or database clears the cache.
+Repeat scans check the database
+revision and segment layout, then rescan the bytes and look up current names.
+Larger databases, active debugging sessions and hosts without the required
+change notifications use live reads. Applying renames and exporting a rename
+script always recheck live bytes.
 
-![](./assets/matches_console.png)
+Choose **Cancel resolution** to discard the pending results and keep the
+previous review. If the database changes during a scan, resolve again.
+Project stops at the second match for each signature and shows **Ambiguous (2+)**.
+Use **Search** to see every matching address.
 
-If the matched address is not a function name or has no function name, it falls back to just printing the address:
+Direct IDB import requires a **closed, trusted `.i64`** with a saved SigMaker
+project. A separate Python process opens a temporary copy using IDALib.
+To select an interpreter, set `SIGMAKER_IDALIB_PYTHON` to the absolute path
+of a Python executable with `idapro` installed before launching IDA.
+Use JSON if IDALib is unavailable. Projects support up to 10,000 entries
+and 4 MiB of JSON. Project preserves each original name across builds,
+including spaces and punctuation. Names must be nonblank and contain at most
+16,384 printable Unicode characters.
 
-![](./assets/matches_console_no_func.png)
+#### When IDA rejects a name
+
+A signature can match uniquely even if the destination IDB rejects its name.
+Select the blocked row and choose **Name help…**. SigMaker keeps the original name and
+excludes that row from renames and exported scripts.
+
+If IDA disallows a character, check `NameChars` and `MangleChars` in your
+[personal configuration](https://hex-rays.com/blog/igors-tip-of-the-week-33-idas-user-directory-idausr).
+IDA loads `$IDAUSR/cfg/ida.cfg` after its installed configuration. You can
+override individual directives there without editing the shipped file.
+SigMaker never changes these settings. Changing the character rules won't
+resolve a reserved name or a conflict with an existing symbol.
 
 ### Signature Configuration
 
-`sigmaker` also supports configurable wildcardable operands for unique signature creation:
+Choose **Settings…** in the floating window to set your preferred clipboard
+format, operand wildcard rules, default segment scope, signature length limits
+and prompts. Use **Operand types…** to choose which operand types SigMaker can
+wildcard. SigMaker saves preferences, including **Show operands**, as JSON
+in IDA's registry under `SigMakerSettings.v1`. These preferences apply across
+IDA databases. On macOS and Linux, IDA normally stores them in
+[`~/.idapro/ida.reg`](https://python.docs.hex-rays.com/ida_registry/index.html).
+On Windows, IDA uses the Windows registry.
 
-![](./assets/operand_selection.png)
-
-There are also various options that be configured via the `Other options` button:
-
-![](./assets/optional_configuration.png)
+**Save to IDB** stores the project in the current database. **Recent** keeps
+up to ten signatures in memory for the current session. SigMaker does not
+create or require a SQLite database.
 
 ## Performance
+
+### Background reading
+
+- [IDA Pro and Cython: super-charging the work-horse of reverse engineering](https://mahmoudimus.com/blog/2025/08/ida-pro-and-cython-super-charging-the-work-horse-of-reverse-engineering/) covers how the optional SIMD speedups were built.
+- [Growing a unique function signature without rescanning the binary](https://mahmoudimus.com/blog/2026/05/growing-a-unique-function-signature-without-rescanning-the-binary/) explains the search algorithm, with interactive visualizations.
+- [How do you know your Cython hot loop is fast enough?](https://mahmoudimus.com/blog/2026/05/how-do-you-know-your-cython-hot-loop-is-fast-enough/) shows how I measured the memory bandwidth limit.
 
 SigMaker's "find the shortest unique signature for the current function" search has been heavily optimized. On a real 16 MB module, a single worst-case function search once took **462 seconds (7.7 minutes)**. A stack of four optimizations brought the heaviest searches down to the tens-of-seconds range and typical ones to near-instant. One user [reported](https://github.com/mahmoudimus/ida-sigmaker/issues/27#issuecomment-4577775008) the progress wait-box now "barely show[s] up for a 26 byte signature."
 
@@ -363,9 +556,14 @@ Each non-empty line is one signature:
 
 - **Unnamed pattern:** Write the pattern by itself. The result is labeled with
   its source line.
-- **Named pattern:** Use `name := pattern` or `name = pattern`.
-- **Quoted pattern:** Quotes are accepted only around the right-hand side of a
-  named pattern, as in `update = "E8 ? ? ? ? 48"`.
+- **Named pattern:** Use `name := pattern` or `name = pattern`. Simple
+  identifiers and qualified names like `Player::Tick` can be unquoted.
+- **Quoted name:** Use a JSON string with either separator, for example
+  `"std::vector<int>::operator=" = 48 89 C7` or `"runtime.(*Func).FileLine" := E8 ? ? ? ?`.
+  Escape a literal double quote as `\"` and a backslash as `\\`.
+  Inside the quotes, `=`, `:=`, `#` and `//` are part of the name.
+- **Quoted pattern:** The right-hand side may also be quoted, as in
+  `update = "E8 ? ? ? ? 48"`.
 - **Comments:** `#` and `//` comments are ignored outside quoted strings.
   Markdown fence lines are also skipped, which makes snippets from issues and
   notes safe to paste.
@@ -466,6 +664,10 @@ address.
   exported as a completed entry.
 
 #### GUI and headless embedding
+
+For a single vendored file, use the release asset or [build it from source](#build-from-source).
+The standalone file keeps the engine before `class Profiler:` for hosts that
+strip the UI. A normal `import sigmaker` uses the package modules directly.
 
 `SignatureSearcher` and `BatchSignatureSearcher` select their default services
 once from the host:
@@ -619,6 +821,10 @@ file offsets while keeping C output out of the built-in format list.
 
 ### Stability contract
 
+Project is opt-in. Importing `sigmaker` and using the existing library APIs
+leave the Project UI, netnodes, interpreter discovery and IDALib helper
+inactive. The public API and default signature generation are unchanged.
+
 If you embed `sigmaker`, you can rely on the following. These guarantees are
 checked before any change to the public surface:
 
@@ -735,11 +941,21 @@ non-blocking, while the local 90% CI gate remains authoritative.
 
 ### Contributing
 
+For interface changes, follow the [SigMaker UI style guide](docs/ui-style-guide.md).
+It covers native themes, editor interactions, table density and cross-platform
+layout checks.
+
 1. Fork the repository
 2. Create a feature branch
 3. Make your changes
 4. Test thoroughly
 5. Submit a pull request
+
+Edit the Python package under `src/sigmaker/`. The floating window lives in
+`_window.py`, the signature editor in `_editor.py`, and Project controls in
+`_project_ui.py`. HCLI uses `plugin.py` to load the local package. Releases
+assemble the same sources into `sigmaker.py`. Regenerate this file after
+changing the package if you test a manual installation.
 
 The version lives in one place, `__version__` in `src/sigmaker/__init__.py`. To keep `ida-plugin.json` in step with it automatically, enable the repo's git hook once per clone:
 

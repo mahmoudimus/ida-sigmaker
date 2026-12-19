@@ -2,7 +2,39 @@
 
 All notable user-visible changes to this plugin are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.0-rc.1] - Pending
+
+See the [migration guide](docs/migration-v2.md) for shortcut mappings,
+script compatibility and rollback, and the [README](README.md) for setup.
+
+### Backwards compatibility
+
+- The public Python generation, search and formatting APIs and all four output formats remain compatible with 1.17.2. The assembled standalone file retains the `class Profiler:` boundary for embedders. Headless search still defaults to silent progress.
+
+### Breaking changes
+
+- **Ctrl-Alt-S** and `pysigmaker:show` open or focus the floating window. The modal launcher is gone. Macros that confirmed the form need to invoke an action such as `pysigmaker:create_cursor` directly.
+- Manual source installs require the assembled `dist/sigmaker.py` from `python tools/build_standalone.py`. Renaming `src/sigmaker/__init__.py` alone omits the UI modules.
+
+### Changed
+
+- Code and signatures follow IDA’s disassembly font. If unavailable, SigMaker prefers JetBrains Mono, Cascadia Mono and IBM Plex Mono before platform defaults.
+- **Ctrl-Alt-F** opens Search. Assign a shortcut to **Signature at cursor** in IDA to generate and copy in one step. The Create menu keeps cursor, function, xref and selection actions together. Settings persist across sessions.
+- Inspect one output format at a time and switch formats without rerunning generation. Search keeps its own results. Recent signatures remain available during the session.
+- Project groups import actions by source. About and Settings have more space between them and the tab border.
+- Project scans copied bytes in a background worker and supports cancellation. Project marks a signature ambiguous after two matches. Search and the Python search APIs still return every match.
+- Project reuses unchanged segment bytes across scans. The cache limit defaults to 128 MiB and can be changed in Settings or set to 0 to disable caching. Rename and script preflight always read the database again.
+
+### Added
+
+- Create can find the shortest unique pattern within a selection or start at its first byte. **Entire selection** remains the default for each new range.
+- For selections over 512 bytes, **Entire selection** in Create previews 128 bytes and waits for you to copy, export or check the full pattern.
+- Choose **From function entry** or **Entire function** on Create. For split functions, **Entire function** generates a separate editable signature for each chunk.
+- Carry named signatures across builds with **Project**. Save to the current IDB, exchange JSON or import a saved project from a closed, trusted `.i64` using optional IDALib. Review matches before applying renames or exporting a standalone IDAPython script.
+- **Review renames…** shows both the signature match and the rename destination. Choose **Containing function** to name the function entry when a signature matches inside it. **Matched address** remains the default.
+- Project and batch search accept double-quoted names such as `"Player::~Player" = 48 8B ? 90`. Project preserves the original name across builds and offers `ida.cfg` guidance when the destination IDB rejects a character.
+- Edit wildcards by byte, range or instruction. Compact groups follow IDA's instruction boundaries. Enable **Show operands** for disassembly rows and operand highlighting. Double-click an offset to jump to the source, use **Ctrl+Z** to undo, or **Reset** to restore the generated mask.
+- Live checks report whether an edit still identifies the original address. **Find matches** opens the edited pattern in Search and preserves the original segment for scoped signatures.
 
 ## [1.17.2] - 2026-12-16
 

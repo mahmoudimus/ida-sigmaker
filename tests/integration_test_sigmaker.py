@@ -23,9 +23,6 @@ with warnings.catch_warnings():
     warnings.filterwarnings("ignore")
     import idapro
     import idaapi
-    import ida_allins
-    import ida_ua
-    import idc
 
     import sigmaker
 
@@ -795,14 +792,77 @@ class OpenedFixtureIntegrationTest(CoveredIntegrationTest):
             super().tearDownClass()
 
 
+class TestProjectRenameFixture(OpenedFixtureIntegrationTest):
+    _fixture_parts = ("bin", "test_binary.exe")
+
+    def resolve_in_steps(self, project):
+        steps = sigmaker._project_resolution_steps(project)
+        progress = []
+        while True:
+            try:
+                progress.append(next(steps))
+            except StopIteration as done:
+                self.assertTrue(progress)
+                self.assertTrue(all(isinstance(p, str) and p for p in progress))
+                return done.value
+
+    def test_project_resolution_matches_batch_after_cancellation(self):
+        project = sigmaker._SignatureProject.from_table(
+            "UniqueTarget = 41 57 41 56 41 55 41 54 55\n"
+            "Common = 48 89\n"
+            "Absent = DE AD BE EF 12 34 56 78\n"
+            "Repeated = 41 56 41 55 41 54 55 57 56 53\n"
+            "Repeated = 41 56 41 55 41 54 55 57 56 53\n"
+            "Nibble = 41 55 41 54 55 57 56 53 48 8? EC 58"
+        )
+        expected = sigmaker._resolve_project(project)
+        self.assertEqual(
+            [r.status for r in expected],
+            ["Unique", "Ambiguous", "Missing", "Unique", "Unique", "Unique"],
+        )
+        self.assertGreater(len(expected[1].matches), 2)
+        self.assertEqual(expected[3].reason, "Duplicate name")
+        steps = sigmaker._project_resolution_steps(project)
+        with patch.object(idaapi, "get_bytes", wraps=idaapi.get_bytes) as read:
+            while not read.called:
+                self.assertIsInstance(next(steps), str)
+            steps.close()
+        with self.assertRaises(StopIteration) as stopped:
+            next(steps)
+        self.assertIsNone(stopped.exception.value)
+        self.assertEqual(
+            self.resolve_in_steps(project),
+            [dataclasses.replace(r, matches=r.matches[:2]) for r in expected],
+        )
+
+    def test_export_and_apply_in_disposable_database(self):
+        pattern = "41 57 41 56 41 55 41 54 55"
+        project = sigmaker._SignatureProject.from_table(f"ReviewedExport = {pattern}")
+        rows = sigmaker._resolve_project(project)
+        self.assertTrue(rows[0].eligible(True), rows)
+        ea, = rows[0].matches
+        script = sigmaker._project_script(project, rows, [0], True)
+        exec(script, {})
+        self.assertEqual(idaapi.get_name(ea), "ReviewedExport")
+        with self.assertRaises(RuntimeError):
+            exec(script, {})
+
+        project = sigmaker._SignatureProject.from_table(f"ReviewedApply = {pattern}")
+        rows = sigmaker._resolve_project(project)
+        self.assertFalse(rows[0].eligible(False))
+        verified = self.resolve_in_steps(project)
+        sigmaker._apply_project_renames(project, rows, [0], True, verified_rows=verified)
+        self.assertEqual(idaapi.get_name(ea), "ReviewedApply")
+
+
 class OperandFixtureIntegrationTest(OpenedFixtureIntegrationTest):
     """Shared decoded-instruction assertions for operand fixtures."""
 
     def _decode_instruction(self, ea, expected_bytes, mnemonic):
-        instruction = ida_ua.insn_t()
-        self.assertEqual(ida_ua.decode_insn(instruction, ea), len(expected_bytes))
+        instruction = idaapi.insn_t()
+        self.assertEqual(idaapi.decode_insn(instruction, ea), len(expected_bytes))
         self.assertEqual(idaapi.get_bytes(ea, instruction.size), expected_bytes)
-        self.assertEqual(idc.print_insn_mnem(ea).upper(), mnemonic)
+        self.assertEqual((idaapi.ua_mnem(ea) or "").upper(), mnemonic)
         return instruction
 
     @staticmethod
@@ -818,6 +878,41 @@ class OperandFixtureIntegrationTest(OpenedFixtureIntegrationTest):
             wildcard_optimized=True,
         )
         return signature
+
+
+class TestSplitFunctionFixture(OpenedFixtureIntegrationTest):
+    """Give the last decoy a tail below its entry, across another function."""
+
+    _fixture_parts = ("x86_64", "minimal_signature.o")
+
+    def test_entire_function_keeps_disjoint_chunks_separate(self):
+        tail = idaapi.get_name_ea(idaapi.BADADDR, "sigmaker_minimal_target")
+        entry = idaapi.get_name_ea(idaapi.BADADDR, "sigmaker_minimal_decoy_b")
+        self.assertNotIn(idaapi.BADADDR, (tail, entry))
+        self.assertLess(tail + 10, entry)
+        self.assertTrue(idaapi.del_func(tail))
+        function = idaapi.get_func(entry)
+        self.assertIsNotNone(function)
+        self.assertTrue(idaapi.append_func_tail(function, tail, tail + 10))
+
+        function = idaapi.get_func(entry)
+        self.assertEqual(
+            sigmaker._function_ranges(function),
+            ((entry, entry + 10), (tail, tail + 10)),
+        )
+        results = sigmaker._function_signatures(
+            function, sigmaker.SigMakerConfig.quick_defaults()
+        )
+        self.assertEqual(
+            [(int(result.address), format(result.signature, "ida")) for result in results],
+            [
+                (entry, "48 8D 05 ? ? ? ? B0 33 C3"),
+                (tail, "48 8D 05 ? ? ? ? B0 31 C3"),
+            ],
+        )
+        for result in results:
+            matches = sigmaker.SignatureSearcher.find_all(format(result.signature, "ida"))
+            self.assertEqual([int(match) for match in matches], [int(result.address)])
 
 
 class TestX86MinimalSignatureFixture(OperandFixtureIntegrationTest):
@@ -840,7 +935,7 @@ class TestX86MinimalSignatureFixture(OperandFixtureIntegrationTest):
         super().setUpClass()
 
     def _function_eas(self):
-        eas = [idc.get_name_ea_simple(name) for name in self._function_names]
+        eas = [idaapi.get_name_ea(idaapi.BADADDR, name) for name in self._function_names]
         self.assertNotIn(idaapi.BADADDR, eas)
         return eas
 
@@ -852,6 +947,11 @@ class TestX86MinimalSignatureFixture(OperandFixtureIntegrationTest):
             "LEA",
         )
         return self._signature_for_instruction(target_ea, instruction)
+
+    def test_instruction_group_rip_relative_lea(self):
+        group, = sigmaker._instruction_groups(self._function_eas()[0], 7)
+        self.assertEqual((group.mode, group.mnemonic.upper()), ("x86-64", "LEA"))
+        self.assertEqual(group.spans, ((2,), (2, 3, 4, 5, 6)))
 
     def test_wildcarded_rip_relative_prefix_is_shared(self):
         function_eas = self._function_eas()
@@ -886,7 +986,7 @@ class TestX86MinimalSignatureFixture(OperandFixtureIntegrationTest):
         self.assertEqual([int(match) for match in matches], [target_ea])
 
     def test_minimal_generator_rejects_unique_signatures_shorter_than_minimum(self):
-        short_ea = idc.get_name_ea_simple(self._short_unique_name)
+        short_ea = idaapi.get_name_ea(idaapi.BADADDR, self._short_unique_name)
         self.assertNotEqual(short_ea, idaapi.BADADDR)
         function = idaapi.get_func(short_ea)
         self.assertIsNotNone(function)
@@ -923,8 +1023,8 @@ class TestThumbCombinedImmediateFixture(OperandFixtureIntegrationTest):
         self.assertEqual(matches, [0x1C])
 
         ea = matches[0]
-        instruction = ida_ua.insn_t()
-        self.assertEqual(ida_ua.decode_insn(instruction, ea), 4)
+        instruction = idaapi.insn_t()
+        self.assertEqual(idaapi.decode_insn(instruction, ea), 4)
         self.assertEqual(idaapi.get_bytes(ea, instruction.size), self._combined_bytes)
         return ea, instruction
 
@@ -933,15 +1033,21 @@ class TestThumbCombinedImmediateFixture(OperandFixtureIntegrationTest):
         with sigmaker.WildcardPolicy.use(policy):
             return self._signature_for_instruction(ea, instruction)
 
+    def test_instruction_group_keeps_combined_thumb_item(self):
+        ea, instruction = self._combined_instruction()
+        group, = sigmaker._instruction_groups(ea, instruction.size)
+        self.assertEqual((group.mode, group.size), ("Thumb", 4))
+        self.assertEqual(group.spans, ((1, 2), (0, 2, 3)))
+
     def test_ida_combines_movs_and_lsls_as_non_offset_immediate(self):
         ea, instruction = self._combined_instruction()
 
-        disassembly = idc.generate_disasm_line(ea, 0).upper()
+        disassembly = idaapi.tag_remove(idaapi.generate_disasm_line(ea, 0) or "").upper()
         self.assertIn("MOVS", disassembly)
         self.assertIn("#0X1000000", disassembly)
 
         immediate = next(op for op in instruction if op.type == idaapi.o_imm)
-        self.assertEqual(instruction.itype, ida_allins.ARM_movl)
+        self.assertEqual(instruction.itype, idaapi.ARM_movl)
         self.assertEqual(idaapi.get_sreg(ea, idaapi.str2reg("T")), 1)
         self.assertEqual(immediate.value, 0x1000000)
         self.assertFalse(idaapi.is_off(idaapi.get_flags(ea), immediate.n))
@@ -1069,7 +1175,7 @@ class TestAArch64StructOffsetFixture(OperandFixtureIntegrationTest):
             aarch64_struct_offsets=struct_offsets,
             aarch64_register_fields=register_fields,
         )
-        base = idc.get_name_ea_simple("sigmaker_aarch64_struct_offsets")
+        base = idaapi.get_name_ea(idaapi.BADADDR, "sigmaker_aarch64_struct_offsets")
         self.assertNotEqual(base, idaapi.BADADDR)
         out = []
         with sigmaker.WildcardPolicy.use(policy):
@@ -1089,6 +1195,14 @@ class TestAArch64StructOffsetFixture(OperandFixtureIntegrationTest):
         self.assertEqual(
             self._signatures(False, False), [row[3] for row in self._instructions]
         )
+
+    def test_instruction_group_aarch64_fields(self):
+        base = idaapi.get_name_ea(idaapi.BADADDR, "sigmaker_aarch64_struct_offsets")
+        mov, add, load = sigmaker._instruction_groups(base, 12)
+        self.assertEqual((mov.mode, mov.mnemonic.upper()), ("AArch64", "MOV"))
+        self.assertEqual(mov.spans, ((0,), (0, 1, 2)))
+        self.assertEqual(add.spans, ((4,), (4, 5), (6,)))
+        self.assertEqual(load.spans, ((8,), (8, 9, 10)))
 
     def test_struct_offsets_only(self):
         self.assertEqual(
@@ -1160,7 +1274,7 @@ E0 01 00 54                     B.EQ            loc_D622D0
         return sigmaker.SigMakerConfig.quick_defaults()
 
     def _target(self):
-        ea = idc.get_name_ea_simple("sigmaker_cross_build_target")
+        ea = idaapi.get_name_ea(idaapi.BADADDR, "sigmaker_cross_build_target")
         self.assertNotEqual(ea, idaapi.BADADDR)
         return ea
 
@@ -1220,7 +1334,7 @@ E0 01 00 54                     B.EQ            loc_D622D0
 
     def test_decoy_alone_is_not_unique_on_the_shared_prefix(self):
         prefix = " ".join(self._HAND_SIG.split()[:20])
-        decoy = idc.get_name_ea_simple("sigmaker_cross_build_decoy")
+        decoy = idaapi.get_name_ea(idaapi.BADADDR, "sigmaker_cross_build_decoy")
         self.assertEqual(
             sorted(int(m) for m in sigmaker.SignatureSearcher.find_all(prefix)),
             sorted([self._target(), decoy]),
@@ -1241,11 +1355,11 @@ class TestMipsHi16Lo16Fixture(OperandFixtureIntegrationTest):
         self.assertFalse(idaapi.inf_is_be())
 
         for ea, expected_bytes, mnemonic, relocation, expected_signature in self._instructions:
-            instruction = ida_ua.insn_t()
-            self.assertEqual(ida_ua.decode_insn(instruction, ea), 4)
+            instruction = idaapi.insn_t()
+            self.assertEqual(idaapi.decode_insn(instruction, ea), 4)
             self.assertEqual(idaapi.get_bytes(ea, instruction.size), expected_bytes)
 
-            disassembly = idc.generate_disasm_line(ea, 0).upper()
+            disassembly = idaapi.tag_remove(idaapi.generate_disasm_line(ea, 0) or "").upper()
             self.assertIn(mnemonic, disassembly)
             self.assertIn(relocation, disassembly)
 
@@ -1280,8 +1394,8 @@ class TestMipsExternalExecutableAcceptance(CoveredIntegrationTest):
         ea = idaapi.inf_get_min_ea()
         end_ea = idaapi.inf_get_max_ea()
         while ea < end_ea:
-            instruction = ida_ua.insn_t()
-            size = ida_ua.decode_insn(instruction, ea)
+            instruction = idaapi.insn_t()
+            size = idaapi.decode_insn(instruction, ea)
             if size <= 0:
                 ea += 1
                 continue

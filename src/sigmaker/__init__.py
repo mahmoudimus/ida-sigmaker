@@ -28,16 +28,15 @@ import time
 import traceback
 import types
 import typing
+import weakref
 
-import ida_allins
 import idaapi
-import idc
 
-_IDA_IS_IDAQ = idaapi.is_idaq
-_IDA_WARNING = idaapi.warning
+_IDA_IS_IDAQ = getattr(idaapi, "is_idaq", None)
+_IDA_WARNING = getattr(idaapi, "warning", None)
 
 __author__ = "mahmoudimus"
-__version__ = "1.17.2"
+__version__ = "2.0.0-rc.1"
 
 PLUGIN_NAME: str = "Signature Maker (py)"
 PLUGIN_VERSION: str = __version__
@@ -761,6 +760,20 @@ def is_address_marked_as_code(ea: int) -> bool:
     return idaapi.is_code(idaapi.get_flags(ea))
 
 
+_SEGMENT_LOAD_PROGRESS: contextvars.ContextVar[typing.Optional[str]] = (
+    contextvars.ContextVar("_sigmaker_segment_load_progress", default=None)
+)
+
+
+@contextlib.contextmanager
+def _segment_load_progress_scope(title: str) -> typing.Iterator[None]:
+    token = _SEGMENT_LOAD_PROGRESS.set(title)
+    try:
+        yield
+    finally:
+        _SEGMENT_LOAD_PROGRESS.reset(token)
+
+
 # Buffer used to cache the entire database when scanning for signatures.
 @dataclasses.dataclass(slots=True)
 class InMemoryBuffer:
@@ -773,6 +786,9 @@ class InMemoryBuffer:
     class LoadMode(enum.Enum):
         SEGMENTS = "segments"
         FILE = "file"
+
+    _LOAD_CHUNK_SIZE: typing.ClassVar[int] = 4 * 1024 * 1024
+    _PROGRESS_INTERVAL_S: typing.ClassVar[float] = 0.1
 
     file_path: pathlib.Path
     mode: LoadMode = dataclasses.field(default=LoadMode.SEGMENTS)
@@ -795,13 +811,67 @@ class InMemoryBuffer:
     def imagebase(self) -> int:
         return idaapi.get_imagebase()
 
+    def _report_segment_load(
+        self,
+        title: str,
+        loaded: int,
+        total: int,
+        last_update: list[float],
+    ) -> None:
+        ui = UIServices.current()
+        now = time.monotonic()
+        if last_update[0] < 0 or now - last_update[0] >= self._PROGRESS_INTERVAL_S:
+            last_update[0] = now
+            ui.replace_progress_message(
+                f"{title}\n\n"
+                "Loading searchable segments...\n"
+                f"{loaded / 1048576:.1f} / {total / 1048576:.1f} MiB\n\n"
+                "Press Cancel to stop"
+            )
+        if ui.cancel_requested():
+            raise UserCanceledError("Segment load canceled")
+
+    def _read_segment_into(
+        self,
+        start_ea: int,
+        size: int,
+        *,
+        total_bytes: int,
+        loaded_before: int,
+        title: typing.Optional[str],
+        last_update: list[float],
+    ) -> int:
+        if size <= 0:
+            return 0
+        chunk_size = size if title is None else self._LOAD_CHUNK_SIZE
+        seg_start = len(self._buffer)
+        read_total = 0
+        while read_total < size:
+            if title is not None:
+                self._report_segment_load(
+                    title, loaded_before + read_total, total_bytes, last_update
+                )
+            want = min(chunk_size, size - read_total)
+            chunk = idaapi.get_bytes(start_ea + read_total, want)
+            if not chunk:
+                break
+            self._buffer.extend(chunk)
+            read_total += len(chunk)
+            if len(chunk) < want:
+                break
+        if read_total:
+            self._segments.append((seg_start, start_ea, read_total))
+        return read_total
+
     def _load_segments(self):
         """Load all IDA segments into a single contiguous bytearray buffer,
         recording each segment's buffer offset so a match offset can be mapped
         back to its real address (segments need not be contiguous, #68)."""
-        buf = self._buffer
+        title = _SEGMENT_LOAD_PROGRESS.get()
+        segments: list[tuple[int, int]] = []
         seg = idaapi.get_first_seg()
         previous_start: typing.Optional[int] = None
+        last_update = [-1.0]
         while seg:
             start_ea = int(seg.start_ea)
             if previous_start is not None and start_ea <= previous_start:
@@ -811,11 +881,32 @@ class InMemoryBuffer:
                 )
             previous_start = start_ea
             size = int(seg.end_ea) - start_ea
-            data = idaapi.get_bytes(start_ea, size)
-            if data:
-                self._segments.append((len(buf), start_ea, len(data)))
-                buf.extend(data)
+            if title is None:
+                self._read_segment_into(
+                    start_ea,
+                    size,
+                    total_bytes=0,
+                    loaded_before=0,
+                    title=None,
+                    last_update=last_update,
+                )
+            else:
+                segments.append((start_ea, size))
             seg = idaapi.get_next_seg(start_ea)
+
+        if title is None:
+            return
+        total_bytes = sum(size for _, size in segments if size > 0)
+        loaded = 0
+        for start_ea, size in segments:
+            loaded += self._read_segment_into(
+                start_ea,
+                size,
+                total_bytes=total_bytes,
+                loaded_before=loaded,
+                title=title,
+                last_update=last_update,
+            )
 
     def offset_mapper(self) -> typing.Callable[[int], int]:
         """Return a callable that maps ASCENDING buffer offsets to real IDA
@@ -893,10 +984,16 @@ class InMemoryBuffer:
         if seg is None:
             self._load_segments()
             return
-        data = idaapi.get_bytes(seg.start_ea, seg.end_ea - seg.start_ea)
-        if data:
-            self._segments.append((len(self._buffer), int(seg.start_ea), len(data)))
-            self._buffer.extend(data)
+        start_ea = int(seg.start_ea)
+        size = int(seg.end_ea) - start_ea
+        self._read_segment_into(
+            start_ea,
+            size,
+            total_bytes=max(size, 0),
+            loaded_before=0,
+            title=_SEGMENT_LOAD_PROGRESS.get(),
+            last_update=[-1.0],
+        )
 
     def _load_input_file(self):
         """Load the original input file into a buffer."""
@@ -1111,12 +1208,11 @@ class SignatureType(enum.Enum):
 
 
 class Action(enum.IntEnum):
-    """User-selectable action in SignatureMakerForm.
+    """SigMaker verbs, kept as a stable enum for library consumers.
 
-    Values are bound to the rAction radio-group order:
-    ("rCreateUniqueSig", "rFindXRefSig", "rCopyCode", "rSearchSignature",
-     "rFindFunctionSig").
-    Changing values requires updating the radio group too.
+    Historically bound to the launcher dialog's radio-group order; the
+    dialog is gone (each verb is a registered IDA action now) but the
+    values stay frozen for compatibility.
     """
 
     CREATE_UNIQUE = 0
@@ -1124,6 +1220,226 @@ class Action(enum.IntEnum):
     COPY_RANGE = 2
     SEARCH = 3
     FIND_FUNCTION_SIG = 4
+
+
+_SETTINGS_UNSET_MASK = -1
+_MAX_CACHE_MIB = 2**31 - 1  # Signed decimal input in the IDA settings form.
+
+
+@dataclasses.dataclass
+class SigMakerSettings:
+    """Durable user preferences backing the zero-dialog actions.
+
+    Field defaults must stay identical to the v1.13.0 launcher-dialog
+    defaults; TestSettingsConfigBridge locks that parity.
+    ``wildcard_policy_mask`` uses ``_SETTINGS_UNSET_MASK`` as a sentinel for
+    "never customized": the architecture-default WildcardPolicy stays in
+    effect, so a mask captured on x86 is never misapplied to an ARM database.
+    """
+
+    wildcard_operands: bool = True
+    wildcard_optimized: bool = True
+    continue_outside_of_function: bool = False
+    scope_to_segment: bool = False
+    enable_continue_prompt: bool = False
+    output_partial_on_cancel: bool = False
+    preferred_format: SignatureType = SignatureType.IDA
+    print_top_x: int = 5
+    max_single_signature_length: int = 100
+    max_xref_signature_length: int = 250
+    prompt_interval: int = -1
+    wildcard_policy_mask: int = _SETTINGS_UNSET_MASK
+    wildcard_struct_offsets: bool = False
+    wildcard_register_fields: bool = False
+    show_operands: bool = False
+    project_cache_mib: int = 128
+
+    def with_policy(self, policy: "WildcardPolicy") -> "SigMakerSettings":
+        return dataclasses.replace(
+            self,
+            wildcard_policy_mask=policy.to_mask(),
+            wildcard_struct_offsets=policy.aarch64_struct_offsets,
+            wildcard_register_fields=policy.aarch64_register_fields,
+        )
+
+    def operand_policy(self) -> "WildcardPolicy":
+        if self.wildcard_policy_mask == _SETTINGS_UNSET_MASK:
+            return WildcardPolicy.current()
+        return dataclasses.replace(
+            WildcardPolicy.from_mask(self.wildcard_policy_mask),
+            aarch64_struct_offsets=self.wildcard_struct_offsets,
+            aarch64_register_fields=self.wildcard_register_fields,
+        )
+
+    def to_json(self) -> str:
+        payload = dataclasses.asdict(self)
+        payload["preferred_format"] = self.preferred_format.value
+        return json.dumps(payload)
+
+    @classmethod
+    def from_json(cls, text) -> "SigMakerSettings":
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            return cls()
+        if not isinstance(payload, dict):
+            return cls()
+        kwargs = {}
+        for field in dataclasses.fields(cls):
+            if field.name not in payload:
+                continue
+            value = payload[field.name]
+            if field.name == "project_cache_mib" and (
+                type(value) is not int or not 0 <= value <= _MAX_CACHE_MIB
+            ):
+                continue
+            if field.name == "preferred_format":
+                try:
+                    value = SignatureType(value)
+                except ValueError:
+                    continue
+            kwargs[field.name] = value
+        try:
+            return cls(**kwargs)
+        except TypeError:
+            return cls()
+
+    def to_config(
+        self,
+        output_format: typing.Optional[SignatureType] = None,
+    ) -> SigMakerConfig:
+        """Per-invocation config, exactly as the old launcher dialog built it.
+
+        Also routes the limit fields that the old ConfigureOptionsForm wrote
+        to class attributes (which never reached instances) through the
+        instance, fixing that defect.
+        """
+        return SigMakerConfig(
+            output_format=output_format or self.preferred_format,
+            wildcard_struct_offsets=self.wildcard_struct_offsets,
+            wildcard_register_fields=self.wildcard_register_fields,
+            wildcard_operands=self.wildcard_operands,
+            continue_outside_of_function=self.continue_outside_of_function,
+            wildcard_optimized=self.wildcard_optimized,
+            enable_continue_prompt=self.enable_continue_prompt,
+            output_partial_on_cancel=self.output_partial_on_cancel,
+            scope_to_segment=self.scope_to_segment,
+            print_top_x=self.print_top_x,
+            max_single_signature_length=self.max_single_signature_length,
+            max_xref_signature_length=self.max_xref_signature_length,
+            prompt_interval=self.prompt_interval,
+        )
+
+
+@dataclasses.dataclass
+class RecentSignatures:
+    """Session-scoped list of recently generated signatures, newest first."""
+
+    limit: int = 10
+    _entries: typing.List[typing.Tuple[int, str]] = dataclasses.field(
+        default_factory=list
+    )
+
+    def add(self, address: int, text: str) -> None:
+        self._entries = [e for e in self._entries if e[0] != address]
+        self._entries.insert(0, (address, text))
+        del self._entries[self.limit :]
+
+    def entries(self) -> typing.List[typing.Tuple[int, str]]:
+        return list(self._entries)
+
+
+class SettingsStore(typing.Protocol):
+    """Persistence seam for SigMakerSettings."""
+
+    def load(self) -> SigMakerSettings: ...
+
+    def save(self, settings: SigMakerSettings) -> None: ...
+
+
+@dataclasses.dataclass
+class InMemorySettingsStore:
+    """Non-persistent store for tests and headless use."""
+
+    settings: SigMakerSettings = dataclasses.field(default_factory=SigMakerSettings)
+
+    def load(self) -> SigMakerSettings:
+        return dataclasses.replace(self.settings)
+
+    def save(self, settings: SigMakerSettings) -> None:
+        self.settings = dataclasses.replace(settings)
+
+
+_SETTINGS_REGISTRY_VALUE = "SigMakerSettings.v1"
+
+
+@dataclasses.dataclass
+class RegistrySettingsStore:
+    """Persist settings as one JSON blob in the IDA registry."""
+
+    value_name: str = _SETTINGS_REGISTRY_VALUE
+
+    def load(self) -> SigMakerSettings:
+        try:
+            raw = idaapi.reg_read_string(self.value_name)
+        except Exception:
+            return SigMakerSettings()
+        if not raw or not isinstance(raw, str):
+            return SigMakerSettings()
+        return SigMakerSettings.from_json(raw)
+
+    def save(self, settings: SigMakerSettings) -> None:
+        try:
+            idaapi.reg_write_string(self.value_name, settings.to_json())
+        except Exception:
+            LOGGER.warning("Could not persist SigMaker settings", exc_info=True)
+
+
+def settings_summary(settings: SigMakerSettings) -> str:
+    """Short provenance line for results, e.g. 'wildcards on, segment scope'."""
+    parts = [
+        "wildcards on" if settings.wildcard_operands else "wildcards off"
+    ]
+    if settings.wildcard_optimized:
+        parts.append("combined-instr wildcards")
+    if settings.continue_outside_of_function:
+        parts.append("continues past function")
+    if settings.scope_to_segment:
+        parts.append("segment scope")
+    if settings.wildcard_policy_mask != _SETTINGS_UNSET_MASK:
+        parts.append("custom operand types")
+    return ", ".join(parts)
+
+
+_FORMAT_LABELS: typing.Dict[SignatureType, str] = {
+    SignatureType.IDA: "IDA",
+    SignatureType.x64Dbg: "x64Dbg",
+    SignatureType.Mask: "C (mask)",
+    SignatureType.BitMask: "C (bitmask)",
+}
+
+
+def render_all_formats(
+    signature: "Signature",
+) -> typing.List[typing.Tuple[str, str]]:
+    """Render a signature in every supported output format."""
+    return [
+        (_FORMAT_LABELS[fmt], format(signature, fmt.value))
+        for fmt in SignatureType
+    ]
+
+
+def defined_byte_count(signature_text: str) -> int:
+    """Number of fully defined (non-wildcard) bytes in a signature string.
+
+    Nibble wildcards like ``4?`` count as wildcards. Unparseable input
+    counts zero, so callers can use this as an is-it-worth-searching gate.
+    """
+    try:
+        _, pattern = SigText.normalize(signature_text)
+    except Exception:
+        return 0
+    return sum(1 for _value, is_wildcard in pattern if not is_wildcard)
 
 
 class GenerationStatus(enum.Enum):
@@ -1871,7 +2187,7 @@ def _is_arm_thumb_movl_immediate(evaluation: _OperandEvaluation) -> bool:
     instructions, so this precise instruction-and-mode exception requires
     whole-instruction coverage while ordinary ARM literals remain exact.
     """
-    if evaluation.instruction.itype != ida_allins.ARM_movl:
+    if evaluation.instruction.itype != idaapi.ARM_movl:
         return False
     if evaluation.is_offset():
         return False
@@ -2744,10 +3060,27 @@ def _validated_trimmed_signature(
     return None
 
 
+def _selection_instructions(start: int, end: int):
+    """Resume after data or decode failures with one exact byte per anchor."""
+    walker = InstructionWalker(start, end)
+    while walker.cursor < end:
+        ea = walker.cursor
+        if is_address_marked_as_code(ea):
+            decoded = next(walker, None)
+            if decoded is not None:
+                yield decoded
+                continue
+        elif idaapi_user_canceled():
+            raise UserCanceledError("Selection search canceled")
+        yield ea, None, 1
+        walker.cursor += 1
+
+
 def _decode_function_for_anchors(
     pfn: "idaapi.func_t",
     processor: "InstructionProcessor",
     cfg: "SigMakerConfig",
+    *, selection: bool = False,
 ) -> list[_DecodedInstruction]:
     """Decode a function's instructions once and capture per-instruction
     data for use across all anchor growth loops.
@@ -2766,7 +3099,8 @@ def _decode_function_for_anchors(
         return []
 
     decoded: list[_DecodedInstruction] = []
-    for ea, ins, ins_len in InstructionWalker(pfn.start_ea, pfn.end_ea):
+    walk = _selection_instructions if selection else InstructionWalker
+    for ea, ins, ins_len in walk(pfn.start_ea, pfn.end_ea):
         offset = ea - pfn.start_ea
         if offset < 0 or offset + ins_len > len(func_bytes):
             break
@@ -2774,7 +3108,7 @@ def _decode_function_for_anchors(
 
         operand_offb = 0
         operand_length = 0
-        if cfg.wildcard_operands:
+        if ins is not None and cfg.wildcard_operands:
             off, length = [0], [0]
             if processor.operand_processor.get_operand(
                 ins, off, length, cfg.wildcard_optimized
@@ -2834,6 +3168,13 @@ class MinimalFunctionSignatureGenerator:
                 degenerate, < MIN_USEFUL_SIG_BYTES bytes).
             UserCanceledError: If the progress reporter signals cancel.
         """
+        return self._generate(pfn, cfg)
+
+    def _generate(
+        self, pfn, cfg: SigMakerConfig, *, selection: bool = False, start_only: bool = False
+    ) -> GeneratedSignature:
+        target = "selection" if selection else "function"
+        minimum = 1 if selection else self.MIN_USEFUL_SIG_BYTES
         candidates: list[GeneratedSignature] = []
         progress = _FunctionSigProgress(
             pfn_start_ea=int(pfn.start_ea),
@@ -2842,9 +3183,9 @@ class MinimalFunctionSignatureGenerator:
             best_size=cfg.max_single_signature_length,
         )
 
-        decoded = _decode_function_for_anchors(pfn, self.processor, cfg)
+        decoded = _decode_function_for_anchors(pfn, self.processor, cfg, selection=selection)
         if not decoded:
-            raise Unexpected("No unique signature within function")
+            raise Unexpected(f"No unique signature within {target}")
 
         speedups = _Speedups.current()
         use_speedups = speedups.available
@@ -2868,20 +3209,21 @@ class MinimalFunctionSignatureGenerator:
             index = _ByteIndex.build(data_mv)
             search_ranges = _buffer_search_range_arrays(buf, len(data_mv))
 
+        anchors = decoded[:1] if start_only else decoded
         # Iterate the pre-decoded anchors inside a ProgressBox so the wait
         # box shows live progress (issue #27). enumerate() keeps the index
         # for slicing while leaving the yielded item a non-int, so
         # _FunctionSigProgress falls back to current_anchor_ea for display.
         for anchor_idx, di in ProgressBox(
-            enumerate(decoded),
-            total=len(decoded),
-            initial_message=(
+            enumerate(anchors),
+            total=len(anchors),
+            initial_message="Searching selection for a unique signature" if selection else (
                 "Find shortest function signature\n\n"
                 "Trying every instruction in the function as a start point; "
                 "growing each until unique and keeping the shortest.\n\n"
                 "Press Cancel to stop"
             ),
-            format_message=progress,
+            format_message=None if selection else progress,
         ):
             if (
                 self.progress_reporter is not None
@@ -2904,10 +3246,11 @@ class MinimalFunctionSignatureGenerator:
                 progress=progress,
                 index=index,
                 search_ranges=search_ranges,
+                selection=selection,
             )
             if sig is None:
                 continue
-            if len(sig) < self.MIN_USEFUL_SIG_BYTES:
+            if len(sig) < minimum:
                 continue
 
             candidate = GeneratedSignature(sig, Match(di.ea))
@@ -2915,14 +3258,23 @@ class MinimalFunctionSignatureGenerator:
             progress.best_size = min(progress.best_size, len(sig))
 
             wildcard_count = sum(1 for b in sig if b.is_wildcard)
-            if len(sig) <= self.MIN_USEFUL_SIG_BYTES and wildcard_count == 0:
+            if len(sig) <= minimum and wildcard_count == 0:
                 break
 
         if not candidates:
-            raise Unexpected("No unique signature within function")
+            raise Unexpected(f"No unique signature within {target}")
 
         candidates.sort()
-        return candidates[0]
+        best = candidates[0]
+        if selection and buf is not None:
+            # Recheck the final trimmed pattern against its actual origin.
+            matches = SignatureSearcher.find_all(
+                f"{best.signature:ida}", buf=buf, skip_more_than_one=True,
+                raise_on_cancel=True,
+            )
+            if matches != [best.address]:
+                raise Unexpected("Could not verify a unique match at the selected address")
+        return best
 
     def _grow_unique_from_decoded(
         self,
@@ -2936,6 +3288,7 @@ class MinimalFunctionSignatureGenerator:
         search_ranges: typing.Optional[
             tuple[typing.Sequence[int], typing.Sequence[int]]
         ] = None,
+        selection: bool = False,
     ) -> typing.Optional[Signature]:
         """Grow a signature from ``decoded[anchor_idx]`` forward until unique.
 
@@ -2975,8 +3328,32 @@ class MinimalFunctionSignatureGenerator:
             prev_len = len(sig)
             self._append_decoded_to_sig(sig, decoded[i])
 
-            if len(sig) > max_len:
+            over_budget = len(sig) > max_len
+            if over_budget and not selection:
                 return None
+
+            if selection and (over_budget or seed_buf is None or len(sig) < min_useful):
+                # A long final instruction can still beat the best candidate
+                # when its trailing wildcard operand is removed.
+                trimmed = Signature(sig)
+                trimmed.trim_signature()
+                if len(trimmed) > max_len:
+                    return None
+                # The fallback scanner can stop after two matches. Cancellation
+                # must raise, since a partial scan can report a single hit.
+                origin = decoded[anchor_idx].ea
+                scope = (
+                    SignatureSearcher._scope_for_ea(origin)
+                    if cfg.scope_to_segment and seed_buf is None else None
+                )
+                if trimmed and SignatureSearcher.find_all(
+                    f"{trimmed:ida}", buf=seed_buf, scope=scope, skip_more_than_one=True,
+                    raise_on_cancel=True,
+                ) == [Match(origin)]:
+                    return trimmed
+                if over_budget:
+                    return None
+                continue
 
             # Below MIN_USEFUL_SIG_BYTES the seed scan would enumerate every
             # match of a short, common prefix (e.g. a 1-byte instruction that
@@ -3118,6 +3495,14 @@ class RangeSignatureGenerator:
         Raises:
             UserCanceledError: If user cancels via progress reporter
         """
+        sig = self._untrimmed(start_ea, end_ea, cfg)
+        sig.trim_signature()
+        return sig
+
+    def _untrimmed(
+        self, start_ea: int, end_ea: int, cfg: SigMakerConfig, *, clip_end: bool = False
+    ) -> Signature:
+        """Preserve trailing wildcard operands for exact function chunks."""
         sig = Signature()
 
         # Handle pure data ranges
@@ -3129,7 +3514,10 @@ class RangeSignatureGenerator:
         walker = InstructionWalker(start_ea, end_ea)
         instruction_count = 0
 
-        for cur_ea, ins, _ in walker:
+        for cur_ea, ins, size in walker:
+            if clip_end and cur_ea + size > end_ea:
+                sig.add_bytes_to_signature(cur_ea, end_ea - cur_ea, is_wildcard=False)
+                break
             # Check for cancellation via progress reporter
             if self.progress_reporter is not None and self.progress_reporter.should_cancel():
                 raise UserCanceledError("Signature generation canceled by user")
@@ -3148,7 +3536,6 @@ class RangeSignatureGenerator:
                 walker.cursor, remaining_bytes, is_wildcard=False
             )
 
-        sig.trim_signature()
         return sig
 
 
@@ -3293,6 +3680,55 @@ class SignatureMaker:
         return GeneratedSignature(sig)
 
 
+def _function_ranges(pfn) -> tuple[tuple[int, int], ...]:
+    """Keep the entry first and every IDA tail separate, even if shared."""
+    entry = (int(pfn.start_ea), int(pfn.end_ea))
+    try:
+        ranges = sorted(
+            (int(chunk.start_ea), int(chunk.end_ea))
+            for chunk in idaapi.func_tail_iterator_t(pfn)
+        )
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        raise Unexpected("Cannot enumerate function chunks") from exc
+    if entry not in ranges or len(ranges) != pfn.tailqty + 1:
+        raise Unexpected("Incomplete function chunk list")
+    previous_end = 0
+    for start, end in ranges:
+        if start < previous_end or end <= start or end >= idaapi.BADADDR:
+            raise Unexpected("Invalid or overlapping function chunks")
+        previous_end = end
+    ranges.remove(entry)
+    return (entry, *ranges)
+
+
+def _require_initialized_bytes(start: int, size: int, label: str) -> None:
+    # IDA may fill undefined bytes with zero, even on a full-length read.
+    data = idaapi.get_bytes_and_mask(start, size)
+    required = (1 << size) - 1
+    if (
+        not data or len(data[0]) != size
+        or (int.from_bytes(data[1], "little") & required) != required
+    ):
+        raise Unexpected(f"Unreadable {label} at {start:#x}")
+
+
+def _function_signatures(pfn, cfg: SigMakerConfig) -> tuple[GeneratedSignature, ...]:
+    """Build one exact, unchecked pattern per range before publishing any."""
+    generator = RangeSignatureGenerator(InstructionProcessor(OperandProcessor()))
+    results = []
+    with _cfg_policy_scope(cfg):
+        for start, end in _function_ranges(pfn):
+            if idaapi_user_canceled():
+                raise UserCanceledError("Function generation canceled")
+            size = end - start
+            _require_initialized_bytes(start, size, "function chunk")
+            signature = generator._untrimmed(start, end, cfg)
+            if len(signature) != size:
+                raise Unexpected(f"Incomplete function chunk at {start:#x}")
+            results.append(GeneratedSignature(signature, Match(start)))
+    return tuple(results)
+
+
 class _XrefSearchBuffers:
     """Own the reusable SIMD search buffers for one Xref operation."""
 
@@ -3313,13 +3749,14 @@ class _XrefSearchBuffers:
 
         buf = self._buffers.get(scope_ea)
         if buf is None:
-            if scope_ea is None:
-                buf = InMemoryBuffer.load(mode=InMemoryBuffer.LoadMode.SEGMENTS)
-            else:
-                buf = InMemoryBuffer.load(
-                    mode=InMemoryBuffer.LoadMode.SEGMENTS,
-                    scope_ea=scope_ea,
-                )
+            with _segment_load_progress_scope("Find shortest XREF signature"):
+                if scope_ea is None:
+                    buf = InMemoryBuffer.load(mode=InMemoryBuffer.LoadMode.SEGMENTS)
+                else:
+                    buf = InMemoryBuffer.load(
+                        mode=InMemoryBuffer.LoadMode.SEGMENTS,
+                        scope_ea=scope_ea,
+                    )
             self._buffers[scope_ea] = buf
         return buf
 
@@ -4048,6 +4485,9 @@ def _load_search_buffer(
         )
 
 
+_QUALIFIED_NAME = r"[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*"
+
+
 @dataclasses.dataclass(slots=True)
 class SignatureSearcher:
     """Parses a signature string and searches the DB for matches."""
@@ -4059,9 +4499,7 @@ class SignatureSearcher:
     source_line: int = dataclasses.field(default=0, kw_only=True)
 
     _FENCE_RE: typing.ClassVar[re.Pattern[str]] = re.compile(r"^```")
-    _NAMED_PATTERN_RE: typing.ClassVar[re.Pattern[str]] = re.compile(
-        r"^([A-Za-z_]\w*)\s*(?::=|=)\s*(.+)$"
-    )
+    _ASSIGNMENT_RE: typing.ClassVar[re.Pattern[str]] = re.compile(r"\s*:?=\s*")
 
     @classmethod
     def from_signature(
@@ -4104,13 +4542,24 @@ class SignatureSearcher:
         if not line or cls._FENCE_RE.match(line):
             return None
 
-        named_pattern = cls._NAMED_PATTERN_RE.match(line)
-        if named_pattern:
-            pattern = cls._strip_optional_quotes(named_pattern.group(2).strip())
+        if line.startswith('"'):
+            try:
+                name, end = json.JSONDecoder().raw_decode(line)
+            except json.JSONDecodeError:
+                # Preserve legacy quoted byte strings and per-line parse errors.
+                return cls.from_signature(line, source_line=source_line)
+        elif match := re.match(_QUALIFIED_NAME, line):
+            name, end = match.group(), match.end()
+        else:
+            return cls.from_signature(line, source_line=source_line)
+
+        assignment = cls._ASSIGNMENT_RE.match(line, end)
+        if assignment:
+            pattern = cls._strip_optional_quotes(line[assignment.end():])
             if pattern:
                 return cls.from_signature(
                     pattern,
-                    name=named_pattern.group(1),
+                    name=name,
                     source_line=source_line,
                 )
 
@@ -4624,6 +5073,610 @@ class BatchSignatureSearcher:
             results=results,
             imagebase=imagebase,
         )
+
+
+_PROJECT_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _valid_project_name(name: object) -> bool:
+    """Portable storage rules only. The destination IDB decides rename eligibility."""
+    return (
+        isinstance(name, str)
+        and len(name) <= 16384
+        and name.isprintable()
+        and bool(name.strip())
+    )
+
+
+def _project_context() -> tuple[str, str]:
+    source = architecture = "Unknown"
+    with contextlib.suppress(AttributeError, RuntimeError):
+        source = idaapi.get_root_filename() or source
+    with contextlib.suppress(AttributeError, RuntimeError):
+        digest = idaapi.retrieve_input_file_md5()
+        if isinstance(digest, bytes) and len(digest) == 16:
+            source = f"{source} ({digest.hex()})"
+    with contextlib.suppress(AttributeError, RuntimeError):
+        architecture = _instruction_mode(idaapi.inf_get_min_ea()) or architecture
+    return str(source), str(architecture)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ProjectEntry:
+    name: str
+    pattern: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _SignatureProject:
+    name: str
+    source: str
+    architecture: str
+    entries: tuple[_ProjectEntry, ...]
+
+    def _validate(self) -> None:
+        for field in (self.name, self.source, self.architecture):
+            if (
+                not isinstance(field, str)
+                or len(field) > 512
+                or not field.isprintable()
+            ):
+                raise ValueError("Invalid project metadata")
+        if not self.name.strip() or len(self.entries) > 10000:
+            raise ValueError("Expected a named project with at most 10000 entries")
+        for i, entry in enumerate(self.entries, 1):
+            if not _valid_project_name(entry.name):
+                raise ValueError(f"Invalid name at entry {i}")
+            pattern = entry.pattern
+            if (
+                not isinstance(pattern, str)
+                or len(pattern) > 16384
+                or not pattern.isprintable()
+            ):
+                raise ValueError(f"Invalid pattern at entry {i}")
+            SignatureSearcher._parse_search_signature(pattern)
+
+    def to_bytes(self) -> bytes:
+        self._validate()
+        data = json.dumps({"version": 1, **dataclasses.asdict(self)}, indent=2).encode()
+        if len(data) > _PROJECT_MAX_BYTES:
+            raise ValueError("Project exceeds 4 MiB")
+        return data
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "_SignatureProject":
+        if len(data) > _PROJECT_MAX_BYTES:
+            raise ValueError("Project exceeds 4 MiB")
+        try:
+            obj = json.loads(data.decode("utf-8-sig"))
+        except RecursionError as exc:
+            raise ValueError("Project nesting too deep") from exc
+        if (
+            not isinstance(obj, dict)
+            or type(obj.get("version")) is not int
+            or obj["version"] != 1
+        ):
+            raise ValueError("Expected a version 1 SigMaker project")
+        entries = obj.get("entries")
+        if not isinstance(entries, list) or len(entries) > 10000:
+            raise ValueError("Invalid project entry list")
+        source = obj.get("source")
+        if type(source) is int:
+            source = str(source)
+        try:
+            project = cls(
+                obj["name"],
+                source,
+                obj["architecture"],
+                tuple(_ProjectEntry(**e) for e in entries),
+            )
+        except (TypeError, KeyError) as exc:
+            raise ValueError("Malformed project") from exc
+        project._validate()
+        return project
+
+    @classmethod
+    def from_table(cls, text: str) -> "_SignatureProject":
+        if len(text.encode()) > _PROJECT_MAX_BYTES:
+            raise ValueError("Table exceeds 4 MiB")
+        entries = []
+        for searcher in SignatureSearcher.from_many(text):
+            if not searcher.name:
+                raise ValueError(
+                    f"Expected name = pattern on line {searcher.source_line}"
+                )
+            _, pattern = searcher._parse_search_signature(searcher.input_signature)
+            entries.append(_ProjectEntry(searcher.name, pattern))
+        if not entries:
+            raise ValueError("No named signatures")
+        project = cls("Imported", *_project_context(), tuple(entries))
+        project._validate()
+        return project
+
+    def table(self) -> str:
+        self._validate()
+        lines = []
+        for entry in self.entries:
+            name = entry.name
+            if not re.fullmatch(_QUALIFIED_NAME, name, re.ASCII):
+                name = json.dumps(name, ensure_ascii=False)
+            lines.append(f"{name} = {entry.pattern}")
+        return "\n".join(lines)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ProjectRow:
+    entry: _ProjectEntry
+    matches: tuple[int, ...]
+    current_name: str
+    status: str
+    reason: str
+    target: tuple[str, str]
+    rename_ea: int | None
+    function: bool = False
+
+    def eligible(self, override: bool) -> bool:
+        return self.status == "Unique" and (
+            self.reason == "Ready" or (override and self.reason == "Keep existing name")
+        )
+
+
+_PROJECT_CHUNK_SIZE = 128 * 1024
+_PROJECT_SNAPSHOT_SIZE = 4 * 1024 * 1024
+
+
+@dataclasses.dataclass(slots=True)
+class _ProjectScan:
+    size: int
+    anchor: bytes
+    offset: int
+    value: int
+    mask: int
+    hits: list[int] = dataclasses.field(default_factory=list)
+    native: _SpeedupsModule | None = None
+    signature: _SimdSignatureProtocol | None = None
+
+    @classmethod
+    def compile(
+        cls, pattern: str, native: _SpeedupsModule | None = None
+    ) -> "_ProjectScan":
+        image, masks = _masked_signature_bytes(pattern)
+        offset, length = _longest_exact_run(masks)
+        return cls(
+            len(image),
+            anchor=image[offset : offset + length],
+            offset=offset,
+            value=int.from_bytes(image, "little"),
+            mask=int.from_bytes(masks, "little"),
+            native=native,
+            signature=native.Signature(pattern) if native is not None else None,
+        )
+
+    def scan(
+        self,
+        data: bytes,
+        base: int,
+        overlap: int,
+    ) -> typing.Iterator[str]:
+        # Only consider matches ending in new bytes. Short patterns may have
+        # already matched entirely inside the longest pattern's carry.
+        start = max(0, overlap - self.size + 1)
+        stop = len(data) - self.size + 1
+        view = memoryview(data)
+        # Limit work even for very long masks with a frequent exact anchor.
+        stride = max(1, 1024 * 1024 // self.size)
+        while start < stop and len(self.hits) < 2:
+            end = min(stop, start + stride)
+            if self.native is not None and self.signature is not None:
+                # Bound even a pathological full-mask verification. Resume
+                # one byte after the first hit to retain overlapping matches.
+                while start < end and len(self.hits) < 2:
+                    hit = self.native.scan_bytes(
+                        view[start : end + self.size - 1], self.signature
+                    )
+                    if hit < 0:
+                        start = end
+                        break
+                    self.hits.append(base + start + hit)
+                    start += hit + 1
+                yield f"Scanning {base + start:#x}"
+                continue
+            for _ in range(1024):
+                idx = data.find(
+                    self.anchor,
+                    start + self.offset,
+                    end + self.offset + len(self.anchor) - 1,
+                )
+                if idx < 0:
+                    start = end
+                    break
+                pos = idx - self.offset
+                start = pos + 1
+                if len(self.anchor) != self.size:
+                    candidate = int.from_bytes(view[pos : pos + self.size], "little")
+                    if candidate & self.mask != self.value:
+                        continue
+                self.hits.append(base + pos)
+                if len(self.hits) == 2:
+                    break
+            if start < stop and len(self.hits) < 2:
+                yield f"Scanning {base + start:#x}"
+
+
+@dataclasses.dataclass(slots=True)
+class _ProjectChunk:
+    """One immutable snapshot and the private scan state lent to its worker."""
+
+    data: bytes
+    address: int
+    overlap: int
+    active: list[_ProjectScan]
+
+    def scan(self) -> typing.Iterator[str]:
+        pending = []
+        for i, scan in enumerate(self.active, 1):
+            yield from scan.scan(self.data, self.address - self.overlap, self.overlap)
+            if len(scan.hits) < 2:
+                pending.append(scan)
+            yield f"Scanning {self.address:#x}, signature {i}/{len(self.active)}"
+        self.active = pending
+
+
+def _project_snapshot(ea: int, end: int, tail: bytes, background: bool) -> bytes:
+    # Amortize dispatch across adjacent reads without pinning the UI to a
+    # large IDA call. Synchronous callers still advance one read at a time.
+    limit = min(end, ea + (_PROJECT_SNAPSHOT_SIZE if background else _PROJECT_CHUNK_SIZE))
+    deadline = time.monotonic() + 0.002
+    blocks = [tail] if tail else []
+    while ea < limit:
+        size = min(limit - ea, _PROJECT_CHUNK_SIZE)
+        chunk = idaapi.get_bytes(ea, size)
+        if chunk is None or len(chunk) != size:
+            raise RuntimeError(f"Cannot read {size} bytes at {ea:#x}")
+        blocks.append(bytes(chunk))
+        ea += size
+        if time.monotonic() >= deadline:
+            break
+    return b"".join(blocks)
+
+
+def _project_segments() -> typing.Iterator[tuple[int, int]]:
+    seg = idaapi.get_first_seg()
+    previous_end = None
+    while seg:
+        start, end = int(seg.start_ea), int(seg.end_ea)
+        if end <= start or (previous_end is not None and start < previous_end):
+            raise RuntimeError("Invalid IDA segment order")
+        yield start, end
+        previous_end = end
+        seg = idaapi.get_next_seg(start)
+
+
+@dataclasses.dataclass(slots=True)
+class _ProjectSnapshot:
+    """Raw segment bytes only. A cold job owns the blocks until it finishes."""
+
+    revision: int
+    layout: tuple[tuple[int, int], ...]
+    blocks: dict[int, bytes] = dataclasses.field(default_factory=dict)
+    complete: bool = False
+
+    def fits(self, limit):
+        return limit > 0 and sum(end - start for start, end in self.layout) <= limit
+
+    def read(self, ea, end, tail):
+        if not self.complete:
+            block = _project_snapshot(ea, end, b"", True)
+            self.blocks[ea] = block
+            return tail + block
+
+        # Rebuild overlap for this pattern set. Group adjacent short reads
+        # from the cold pass to reduce Qt dispatches on subsequent scans.
+        parts = [tail, self.blocks[ea]]
+        limit = min(end, ea + _PROJECT_SNAPSHOT_SIZE)
+        ea += len(parts[-1])
+        while ea < limit and ea + len(self.blocks[ea]) <= limit:
+            parts.append(self.blocks[ea])
+            ea += len(parts[-1])
+        return b"".join(parts)
+
+
+def _project_resolution_steps(
+    project: _SignatureProject,
+    *,
+    function: bool = False,
+    background: bool = False,
+    snapshot: _ProjectSnapshot | None = None,
+    native: _SpeedupsModule | None = None,
+) -> typing.Generator[str | _ProjectChunk, None, list[_ProjectRow]]:
+    """Advance on the IDA main thread. Closing discards the partial plan."""
+    scans: dict[str, _ProjectScan] = {}
+    ordered: list[_ProjectScan] = []
+    carry = 0
+    for i, entry in enumerate(project.entries, 1):
+        _, pattern = SignatureSearcher._parse_search_signature(entry.pattern)
+        if pattern not in scans:
+            scans[pattern] = _ProjectScan.compile(pattern, native)
+            carry = max(carry, scans[pattern].size - 1)
+        ordered.append(scans[pattern])
+        yield f"Preparing signatures {i}/{len(project.entries)}"
+
+    active = list(scans.values())
+    tail = b""
+    previous_end = None
+    segments = snapshot.layout if snapshot else _project_segments()
+    for start, end in segments if active else ():
+        if start != previous_end:
+            tail = b""
+        ea = start
+        while ea < end:
+            data = (
+                snapshot.read(ea, end, tail)
+                if snapshot else _project_snapshot(ea, end, tail, background)
+            )
+            work = _ProjectChunk(data, ea, len(tail), active)
+            if background:
+                # The caller must wait for the worker before resuming us.
+                yield work
+            else:
+                yield f"Scanning {ea:#x}"
+                yield from work.scan()
+            active = work.active
+            if not active:
+                break
+            ea += len(data) - len(tail)
+            tail = data[-carry:] if carry else b""
+        previous_end = end
+        if not active:
+            break
+    if snapshot and not snapshot.complete:
+        snapshot.complete = sum(map(len, snapshot.blocks.values())) == sum(
+            end - start for start, end in snapshot.layout
+        )
+
+    return (
+        yield from _classify_project(
+            project, ((tuple(scan.hits), "") for scan in ordered), function=function
+        )
+    )
+
+
+def _resolve_project(
+    project: _SignatureProject, *, function: bool = False
+) -> list[_ProjectRow]:
+    if not project.entries:
+        return []
+    batch = BatchSignatureSearcher(
+        "",
+        [
+            SignatureSearcher.from_signature(e.pattern, name=e.name)
+            for e in project.entries
+        ],
+    ).search()
+    steps = _classify_project(
+        project,
+        ((tuple(m.address for m in r.matches), r.error) for r in batch.results),
+        function=function,
+    )
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def _project_function(ea: int) -> tuple[int | None, str]:
+    # get_func alone returns just the designated owner of a shared tail.
+    chunk = idaapi.get_fchunk(ea)
+    if chunk is None:
+        return None, "No containing function"
+    if idaapi.is_func_tail(chunk) and chunk.refqty != 1:
+        return None, "Shared function tail"
+    owner = idaapi.get_func(ea)
+    if owner is None:
+        return None, "No containing function"
+    return owner.start_ea, ""
+
+
+def _classify_project(
+    project: _SignatureProject,
+    results: typing.Iterable[tuple[tuple[int, ...], typing.Optional[str]]],
+    *,
+    function: bool = False,
+) -> typing.Generator[str, None, list[_ProjectRow]]:
+    names: dict[str, int] = {}
+    addresses: dict[int, int] = {}
+    collected = []
+    for entry, (matches, error) in zip(project.entries, results, strict=True):
+        ea, blocked = None, ""
+        names[entry.name] = names.get(entry.name, 0) + 1
+        if len(matches) == 1:
+            ea = matches[0]
+            if function:
+                ea, blocked = _project_function(ea)
+        collected.append((entry, matches, error, ea, blocked))
+        if ea is not None:
+            addresses[ea] = addresses.get(ea, 0) + 1
+        yield f"Checking conflicts {len(collected)}/{len(project.entries)}"
+
+    target = _project_context()
+    rows = []
+    for entry, matches, error, ea, blocked in collected:
+        current = ""
+        if error:
+            status, reason = "Invalid", error
+        elif not matches:
+            status, reason = "Missing", "No matches"
+        elif len(matches) > 1:
+            status, reason = "Ambiguous", "Multiple matches"
+        elif ea is None:
+            status, reason = "Unique", blocked
+        else:
+            status = "Unique"
+            flags = idaapi.get_full_flags(ea)
+            current = idaapi.get_name(ea) or ""
+            if names[entry.name] > 1:
+                reason = "Duplicate name"
+            elif addresses[ea] > 1:
+                reason = "Address conflict"
+            elif (
+                ea == idaapi.BADADDR
+                or not idaapi.is_mapped(ea)
+                or idaapi.is_tail(flags)
+            ):
+                reason = "Invalid target"
+            elif not idaapi.is_uname(entry.name):
+                reason = "Invalid name"
+            elif current == entry.name:
+                reason = "Already named"
+            elif idaapi.get_name_ea(idaapi.BADADDR, entry.name) != idaapi.BADADDR:
+                reason = "Name in use"
+            elif idaapi.has_user_name(flags):
+                reason = "Keep existing name"
+            else:
+                reason = "Ready"
+        rows.append(
+            _ProjectRow(entry, matches, current, status, reason, target, ea, function)
+        )
+        yield f"Checking names {len(rows)}/{len(collected)}"
+    return rows
+
+
+def _reviewed_rows(
+    project: _SignatureProject,
+    rows: list[_ProjectRow],
+    indices: list[int],
+    override: bool,
+    *,
+    verified_rows: typing.Optional[list[_ProjectRow]] = None,
+) -> list[_ProjectRow]:
+    if (
+        not indices
+        or len(set(indices)) != len(indices)
+        or any(type(i) is not int or not 0 <= i < len(rows) for i in indices)
+    ):
+        raise ValueError("Select eligible project rows")
+    selected = [rows[i] for i in indices]
+    if any(not row.eligible(override) for row in selected):
+        raise ValueError("Selection contains blocked renames")
+    function = selected[0].function
+    if any(row.function != function for row in rows):
+        raise ValueError("Inconsistent project rename mode")
+    if verified_rows is None:
+        verified_rows = _resolve_project(project, function=function)
+    if rows != verified_rows:
+        raise ValueError("Project results changed. Resolve and review again.")
+    return selected
+
+
+def _apply_project_renames(
+    project: _SignatureProject,
+    rows: list[_ProjectRow],
+    indices: list[int],
+    override: bool,
+    *,
+    verified_rows: typing.Optional[list[_ProjectRow]] = None,
+) -> str:
+    selected = _reviewed_rows(
+        project, rows, indices, override, verified_rows=verified_rows
+    )
+    for count, row in enumerate(selected):
+        ea = row.rename_ea
+        assert ea is not None
+        if not idaapi.set_name(ea, row.entry.name, idaapi.SN_CHECK | idaapi.SN_NOWARN):
+            return f"Renamed {count} of {len(selected)}. IDA rejected {row.entry.name} at {ea:#x}."
+    return f"Renamed {len(selected)} of {len(selected)}."
+
+
+def _project_script(
+    project: _SignatureProject,
+    rows: list[_ProjectRow],
+    indices: list[int],
+    override: bool,
+    *,
+    verified_rows: typing.Optional[list[_ProjectRow]] = None,
+) -> str:
+    selected = _reviewed_rows(
+        project, rows, indices, override, verified_rows=verified_rows
+    )
+    digest = idaapi.retrieve_input_file_md5()
+    if not isinstance(digest, bytes) or len(digest) != 16:
+        raise ValueError("Cannot identify target input file")
+    plan = []
+    for row in selected:
+        _, normalized = SignatureSearcher._parse_search_signature(row.entry.pattern)
+        image, mask = _masked_signature_bytes(normalized)
+        plan.append(
+            (
+                row.rename_ea,
+                row.matches[0],
+                row.entry.name,
+                row.current_name,
+                row.reason == "Keep existing name",
+                image,
+                mask,
+            )
+        )
+    statements = ",\n    ".join(map(repr, plan))
+    return f"""# SigMaker reviewed renames for IDAPython 9.x
+# Each row records destination, match, new name, previous name, explicit user-name
+# replacement approval, signature bytes and bit mask. Review before running.
+import idaapi as ida
+
+function = {selected[0].function!r}
+plan = [
+    {statements},
+]
+if ida.retrieve_input_file_md5() != {digest!r}:
+    raise RuntimeError("Different input file")
+
+# Preflight the entire selection before changing any names.
+start, end = ida.inf_get_min_ea(), ida.inf_get_max_ea()
+flags = ida.BIN_SEARCH_FORWARD | ida.BIN_SEARCH_CASE | ida.BIN_SEARCH_NOBREAK
+search = getattr(ida, "bin_search", None) or ida.bin_search3
+for ea, match, name, old, approved, image, mask in plan:
+    # Compile whole-byte wildcards, then verify partial nibbles separately.
+    pattern = " ".join(f"{{b:02X}}" if m == 255 else "?" for b, m in zip(image, mask))
+    binary = ida.compiled_binpat_vec_t()
+    ida.parse_binpat_str(binary, start, pattern, 16)
+    if binary.empty():
+        raise RuntimeError("Cannot compile signature: " + name)
+    partial = [i for i, m in enumerate(mask) if m not in (0, 255)]
+    cursor = start
+    found = False
+    while cursor < end:
+        hit, _ = search(cursor, end, binary, flags)
+        if hit == ida.BADADDR:
+            break
+        if hit < cursor or hit >= end:
+            raise RuntimeError("Invalid search result: " + name)
+        cursor = hit + 1
+        if any(ida.get_byte(hit + i) & mask[i] != image[i] for i in partial):
+            continue
+        if hit != match:
+            raise RuntimeError("Signature moved or ambiguous: " + name)
+        found = True
+    if not found:
+        raise RuntimeError("Signature no longer unique at reviewed address: " + name)
+    if function:
+        chunk = ida.get_fchunk(match)
+        owner = ida.get_func(match)
+        if (chunk is None or (ida.is_func_tail(chunk) and chunk.refqty != 1)
+                or owner is None or owner.start_ea != ea):
+            raise RuntimeError("Containing function changed or ambiguous: " + name)
+    elif match != ea:
+        raise RuntimeError("Unexpected rename destination: " + name)
+    state = ida.get_full_flags(ea)
+    if (not ida.is_mapped(ea) or ida.is_tail(state) or not ida.is_uname(name)
+            or (ida.get_name(ea) or "") != old or bool(ida.has_user_name(state)) != approved
+            or ida.get_name_ea(ida.BADADDR, name) != ida.BADADDR):
+        raise RuntimeError("Rename conflict: " + name)
+
+for count, (ea, match, name, *_) in enumerate(plan):
+    if not ida.set_name(ea, name, ida.SN_CHECK | ida.SN_NOWARN):
+        raise RuntimeError(f"Stopped after {{count}} renames at {{ea:#x}}")
+print(f"Renamed {{len(plan)}} entries")
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -5173,6 +6226,215 @@ def _is_local_branch(insn, function_start: int) -> bool:
     return False
 
 
+_PROJECT_NODE = "$ SigMaker.Project"
+_PROJECT_TIMEOUT = 120.0
+
+
+def _project_idb_path() -> str:
+    return idaapi.get_path(idaapi.PATH_TYPE_IDB) or ""
+
+
+def _load_idb_project() -> _SignatureProject | None:
+    data = idaapi.netnode(_PROJECT_NODE, 0, False).getblob(0, "P")
+    return _SignatureProject.from_bytes(bytes(data)) if data else None
+
+
+def _save_idb_project(project: _SignatureProject) -> None:
+    data = project.to_bytes()
+    if not idaapi.netnode(_PROJECT_NODE, 0, True).setblob(data, 0, "P"):
+        raise OSError("Could not save the project in this IDB.")
+
+
+def _load_json_project(path: str | pathlib.Path) -> _SignatureProject:
+    with open(path, "rb") as stream:
+        return _SignatureProject.from_bytes(stream.read(_PROJECT_MAX_BYTES + 1))
+
+
+def _save_json_project(path: str | pathlib.Path, project: _SignatureProject) -> None:
+    import tempfile
+
+    data = project.to_bytes()
+    target = pathlib.Path(path)
+    if target.suffix.lower() != ".json":
+        raise ValueError("Choose a .json file for the project.")
+    stream = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+    try:
+        with stream:
+            stream.write(data)
+        os.replace(stream.name, target)
+    finally:
+        pathlib.Path(stream.name).unlink(missing_ok=True)
+
+
+def _project_python() -> str | None:
+    """Find a candidate without spawning Python or loading IDALib into IDA."""
+    override = os.environ.get("SIGMAKER_IDALIB_PYTHON")
+    if override:
+        path = pathlib.Path(override).expanduser()
+        return (
+            str(path)
+            if path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
+            else None
+        )
+    roots = [os.environ.get("VIRTUAL_ENV"), sys.prefix, sys.exec_prefix]
+    for name in ("IDA_INSTALL_DIR", "IDA_PREFIX"):
+        if base := os.environ.get(name):
+            roots.append(os.path.join(base, ".venv"))
+    for root in roots:
+        if not root or not os.path.isabs(root):
+            continue
+        prefix = pathlib.Path(root)
+        if os.name == "nt":
+            candidates = ("Scripts/python.exe", "python.exe")
+            pattern = "Lib/site-packages/idapro"
+        else:
+            candidates = ("bin/python3", "bin/python")
+            pattern = "lib/python*/site-packages/idapro"
+        for candidate in candidates:
+            path = prefix / candidate
+            if path.is_file() and os.access(path, os.X_OK) and any(prefix.glob(pattern)):
+                return str(path)
+    return None
+
+
+# Run in a fresh interpreter. Never import idapro or switch IDBs in the host.
+_PROJECT_HELPER = (
+    """
+import sys, pathlib
+try:
+    import idapro
+    import idaapi
+except ImportError:
+    sys.exit(2)
+if idapro.open_database(sys.argv[1], False) != 0:
+    sys.exit(3)
+try:
+    data = idaapi.netnode(%r, 0, False).getblob(0, "P")
+    if not data:
+        sys.exit(4)
+    pathlib.Path(sys.argv[2]).write_bytes(data)
+finally:
+    idapro.close_database(False)
+"""
+    % _PROJECT_NODE
+)
+
+
+def _import_idb_project(
+    path: str | pathlib.Path,
+    cancelled: typing.Callable[[], bool],
+    progress: typing.Callable[[str], None],
+) -> _SignatureProject:
+    """Worker only. Copy a closed IDB and reap the child before removing its files."""
+    import subprocess
+    import tempfile
+
+    deadline = time.monotonic() + _PROJECT_TIMEOUT
+
+    def check() -> None:
+        if cancelled():
+            raise InterruptedError("Import canceled.")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("IDB import timed out. Try a JSON export.")
+
+    source = pathlib.Path(path)
+
+    def check_source() -> os.stat_result:
+        if (
+            source.suffix.lower() != ".i64"
+            or source.is_symlink()
+            or not source.is_file()
+        ):
+            raise ValueError("Choose an existing .i64 file, not a link.")
+        sidecars = (
+            ".id0",
+            ".id1",
+            ".id2",
+            ".nam",
+            ".til",
+            ".lck",
+            ".lock",
+            ".i64.lock",
+            ".i64.lck",
+        )
+        if any(source.with_suffix(ext).exists() for ext in sidecars):
+            raise ValueError(
+                "This IDB appears to be in use. Close it before importing."
+            )
+        return source.stat()
+
+    check()
+    before = check_source()
+    python = _project_python()
+    if not python:
+        raise RuntimeError(
+            "IDALib unavailable. Set SIGMAKER_IDALIB_PYTHON or use a JSON export."
+        )
+    with tempfile.TemporaryDirectory() as directory:
+        copy = pathlib.Path(directory) / "private.i64"
+        output = pathlib.Path(directory) / "project.json"
+        progress("Copying the source IDB…")
+        with source.open("rb") as src, copy.open("xb") as dst:
+            if src.read(4) != b"IDA2":
+                raise ValueError("Invalid .i64 database.")
+            src.seek(0)
+            while chunk := src.read(1024 * 1024):
+                check()
+                dst.write(chunk)
+        after = check_source()
+        if (
+            not os.path.samestat(before, after)
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != copy.stat().st_size
+            or after.st_size != before.st_size
+        ):
+            raise ValueError("Source IDB changed during import.")
+        progress("Reading the project with IDALib…")
+        check()
+        keys = (
+            "HOME",
+            "PATH",
+            "IDA_INSTALL_DIR",
+            "IDA_PREFIX",
+            "LANG",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "SYSTEMROOT",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+        )
+        with subprocess.Popen(
+            [python, "-I", "-c", _PROJECT_HELPER, str(copy), str(output)],
+            cwd=directory,
+            env={key: os.environ[key] for key in keys if key in os.environ},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as child:
+            try:
+                while child.poll() is None:
+                    check()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        child.wait(timeout=0.1)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        check()
+        if child.returncode == 4:
+            raise ValueError("No SigMaker project saved in this IDB.")
+        if child.returncode == 2:
+            raise RuntimeError(
+                "IDALib unavailable in the selected Python. Use a JSON export."
+            )
+        if child.returncode != 0 or not output.is_file():
+            raise RuntimeError("IDALib could not read this IDB. Try a JSON export.")
+        return _load_json_project(output)
+
+
 class Profiler:
     """Central holder for the optional cProfile session behind the Start/Stop
     Profiling actions.
@@ -5639,7 +6901,7 @@ class _PseudocodeView:
         if not eas:
             return None
         start_ea = min(eas)
-        end_ea = int(idc.get_item_end(max(eas)))
+        end_ea = int(idaapi.get_item_end(max(eas)))
         if end_ea <= start_ea:
             return None
         return start_ea, end_ea
@@ -5718,276 +6980,309 @@ class Clipboard:
         return self.set_text(text)
 
 
-class ConfigureOperandWildcardBitmaskForm(idaapi.Form):
-    """Interactive form to configure wildcardable operands using checkboxes."""
+_SEARCH_DEBOUNCE_MS = 200
+_SEARCH_MIN_DEFINED_BYTES = 4
+_AUTO_SEARCH_MAX_DB_BYTES = 512 * 1024 * 1024
 
-    def __init__(self) -> None:
-        self._has_aarch64_fields = False
-        F = idaapi.Form
-        # Define the form layout
-        form_text = """BUTTON YES* OK
-BUTTON CANCEL Cancel
-Wildcardable Operands
-{FormChangeCb}
-Select operand types that should be wildcarded:
 
-<General Register (al, ax, es, ds...):{opt1}>
-<Direct Memory Reference (DATA) :{opt2}>
-<Memory Ref [Base Reg + Index Reg] :{opt3}>
-<Memory Ref [Base Reg + Index Reg + Displacement] :{opt4}>
-<Immediate Value :{opt5}>
-<Immediate Far Address (CODE) :{opt6}>
-<Immediate Near Address (CODE) :{opt7}>"""
-        registers: typing.List[str] = [
-            "opt1",
-            "opt2",
-            "opt3",
-            "opt4",
-            "opt5",
-            "opt6",
-            "opt7",
-        ]
+def _database_span_bytes() -> int:
+    """Sum of segment sizes, used to gate auto-search on huge databases."""
+    total = 0
+    try:
+        seg = idaapi.get_first_seg()
+        while seg is not None:
+            total += int(seg.end_ea) - int(seg.start_ea)
+            seg = idaapi.get_next_seg(seg.start_ea)
+    except Exception:
+        return 0
+    return total
 
-        # Processor-specific operand types
-        proc_arch = idaapi.ph_get_id()
-        if proc_arch == idaapi.PLFM_386:
-            form_text += """
-<Trace Register :{opt8}>
-<Debug Register :{opt9}>
-<Control Register :{opt10}>
-<Floating Point Register :{opt11}>
-<MMX Register :{opt12}>
-<XMM Register :{opt13}>
-<YMM Register :{opt14}>
-<ZMM Register :{opt15}>
-<Opmask Register :{opt16}>{cWildcardableOperands}>"""
-            registers.extend(
-                [
-                    "opt8",
-                    "opt9",
-                    "opt10",
-                    "opt11",
-                    "opt12",
-                    "opt13",
-                    "opt14",
-                    "opt15",
-                    "opt16",
-                ]
-            )
-        elif proc_arch == idaapi.PLFM_ARM:
-            form_text += """
-<(Unused) :{opt8}>
-<Register list (for LDM/STM) :{opt9}>
-<Coprocessor register list (for CDP) :{opt10}>
-<Coprocessor register (for LDC/STC) :{opt11}>
-<Floating point register list :{opt12}>
-<Arbitrary text stored in the operand :{opt13}>
-<ARM condition as an operand :{opt14}>{cWildcardableOperands}>"""
-            registers.extend(
-                ["opt8", "opt9", "opt10", "opt11", "opt12", "opt13", "opt14"]
-            )
-            if idaapi.inf_is_64bit():
-                # Issue #97. No '#' inside form text: IDA uses it for hints.
-                form_text += """
 
-AArch64 field wildcards (opt-in, issue 97):
-<#Wildcard only the bytes holding MOV/MOVK immediates and non-SP LDR/STR/LDP/STP offsets. Small MOV literals are masked too.#Struct offsets:{a64Offsets}>
-<#Wildcard only the bytes holding register fields. Use instead of General Register for tighter patterns.#Register fields:{a64Registers}>{cAArch64Fields}>"""
-                self._has_aarch64_fields = True
-        elif proc_arch == idaapi.PLFM_PPC:
-            form_text += """
-<Special purpose register :{opt8}>
-<Two FPRs :{opt9}>
-<SH & MB & ME :{opt10}>
-<crfield :{opt11}>
-<crbit :{opt12}>
-<Device control register :{opt13}>{cWildcardableOperands}>"""
-            registers.extend(["opt8", "opt9", "opt10", "opt11", "opt12", "opt13"])
+def _plain_tooltip(text):
+    # Qt detects rich text automatically, including markup in names or operands.
+    if "<" in text:
+        import html
+
+        return f"<qt>{html.escape(text)}</qt>"
+    return text
+
+
+def _load_qt():
+    """Return (QtWidgets, QtGui, QtCore) for this IDA's Qt binding, or None."""
+    try:
+        if ida_version() < (9, 2):
+            from PyQt5 import QtCore, QtGui, QtWidgets  # type: ignore
         else:
-            form_text += """{cWildcardableOperands}>
-"""
-        # Skip o_void visually (>>1) by shifting the bitmask
-        options = WildcardPolicy.current().to_mask() >> 1
-
-        controls = {
-            "FormChangeCb": F.FormChangeCb(self.OnFormChange),
-            "cWildcardableOperands": F.ChkGroupControl(
-                tuple(registers),
-                value=options,
-            ),
-        }
-        if self._has_aarch64_fields:
-            current = WildcardPolicy.current()
-            controls["cAArch64Fields"] = F.ChkGroupControl(
-                ("a64Offsets", "a64Registers"),
-                value=int(current.aarch64_struct_offsets)
-                | (int(current.aarch64_register_fields) << 1),
-            )
-        super().__init__(form_text, controls)
-
-    def OnFormChange(self, fid: int) -> int:
-        """Callback invoked when the form state changes."""
-        current = WildcardPolicy.current()
-        if fid == self.cWildcardableOperands.id:  # type: ignore
-            # re-shift b/c we skipped o_void
-            mask = self.GetControlValue(self.cWildcardableOperands) << 1  # type: ignore
-            WildcardPolicy.set_current(
-                dataclasses.replace(
-                    current,
-                    allowed_types=WildcardPolicy.from_mask(mask).allowed_types,
-                )
-            )
-        elif self._has_aarch64_fields and fid == self.cAArch64Fields.id:  # type: ignore
-            bits = self.GetControlValue(self.cAArch64Fields)  # type: ignore
-            WildcardPolicy.set_current(
-                dataclasses.replace(
-                    current,
-                    aarch64_struct_offsets=bool(bits & 1),
-                    aarch64_register_fields=bool(bits & 2),
-                )
-            )
-        return 1
+            from PySide6 import QtCore, QtGui, QtWidgets  # type: ignore
+        return QtWidgets, QtGui, QtCore
+    except ImportError:
+        return None
 
 
-class ConfigureOptionsForm(idaapi.Form):
-    """Interactive form to configure XREF and signature generation options."""
-
-    def __init__(self) -> None:
-        F = idaapi.Form
-
-        # Define the form layout
-        form_text = """BUTTON YES* OK
-BUTTON CANCEL Cancel
-Options
-
-<#Print top X shortest signatures when generating xref signatures#Print top X XREF signatures     :{opt1}>
-<#Stop after reaching X bytes when generating a single signature#Maximum single signature length :{opt2}>
-<#Stop after reaching X bytes when generating xref signatures#Maximum xref signature length   :{opt3}>
-<#Seconds before the first 'Continue?' prompt fires. -1 disables the prompt entirely (default).#Prompt interval (seconds, -1 disables):{opt4}>
-"""
-
-        self.controls = {
-            "opt1": F.NumericInput(tp=F.FT_DEC),
-            "opt2": F.NumericInput(tp=F.FT_DEC),
-            "opt3": F.NumericInput(tp=F.FT_DEC),
-            "opt4": F.NumericInput(tp=F.FT_DEC),
-        }
-        super().__init__(form_text, self.controls)
-
-    def ExecuteForm(self) -> int:
-        """Execute the form and apply changes to global variables."""
-
-        # Pre-fill form values
-        self.controls["opt1"].value = SigMakerConfig.print_top_x
-        self.controls["opt2"].value = SigMakerConfig.max_single_signature_length
-        self.controls["opt3"].value = SigMakerConfig.max_xref_signature_length
-        self.controls["opt4"].value = SigMakerConfig.prompt_interval
-
-        result = self.Execute()
-        if result != 1:
-            self.Free()
-            return result
-
-        SigMakerConfig.print_top_x = self.controls["opt1"].value
-        SigMakerConfig.max_single_signature_length = self.controls["opt2"].value
-        SigMakerConfig.max_xref_signature_length = self.controls["opt3"].value
-        SigMakerConfig.prompt_interval = self.controls["opt4"].value
-        self.Free()
-        return result
+@dataclasses.dataclass(frozen=True, slots=True)
+class _InstructionGroup:
+    offset: int
+    size: int
+    mnemonic: str
+    operands: tuple[str, ...]
+    spans: tuple[tuple[int, ...], ...]
+    mode: str
 
 
-class SignatureMakerForm(idaapi.Form):
-    """Main form presented when the user invokes the SigMaker plugin."""
+def _instruction_mode(ea: int) -> str:
+    processor = idaapi.ph_get_id()
+    if processor == idaapi.PLFM_ARM:
+        if idaapi.inf_is_64bit():
+            return "AArch64"
+        return "Thumb" if _is_thumb_at(ea) else "ARM"
+    if processor == idaapi.PLFM_386:
+        return "x86-64" if idaapi.inf_is_64bit() else "x86"
+    return idaapi.inf_get_procname()
 
-    def __init__(self) -> None:
-        F = idaapi.Form
-        form_text = (
-            f"""STARTITEM 0
-BUTTON YES* OK
-BUTTON CANCEL Cancel
-{PLUGIN_NAME} v{PLUGIN_VERSION} {"(SIMD ENABLED)" if _Speedups.current().available else "(NO SIMD SPEEDUP)"}"""
-            + r"""
-{FormChangeCb}
-Select action:
-<#Select an address, and create a code signature for it#Create unique signature for current code address:{rCreateUniqueSig}>
-<#Select an address or variable, and create code signatures for its references. Will output the shortest 5 signatures#Find shortest XREF signature for current data or code address:{rFindXRefSig}>
-<#Select 1+ instructions, and copy the bytes using the specified output format#Copy selected code:{rCopyCode}>
-<#Paste any string containing your signature/mask and find matches#Search for a signature:{rSearchSignature}>
-<#Find the shortest unique signature anywhere inside the current function, with automatic xref fallback if the function body is not unique#Find shortest unique signature for current function:{rFindFunctionSig}>{rAction}>
 
-Output format:
-<#Example - E8 ? ? ? ? 45 33 F6 66 44 89 34 33#IDA Signature:{rIDASig}>
-<#Example - E8 ?? ?? ?? ?? 45 33 F6 66 44 89 34 33#x64Dbg Signature:{rx64DbgSig}>
-<#Example - \\\xE8\\\x00\\\x00\\\x00\\\x00\\\x45\\\x33\\\xF6\\\x66\\\x44\\\x89\\\x34\\\x33 x????xxxxxxxx#C Byte Array String Signature + String mask:{rByteArrayMaskSig}>
-<#Example - 0xE8, 0x00, 0x00, 0x00, 0x00, 0x45, 0x33, 0xF6, 0x66, 0x44, 0x89, 0x34, 0x33 0b1111111100001#C Bytes Signature + Bitmask:{rRawBytesBitmaskSig}>{rOutputFormat}>
+def _arm_operand_bytes(mode, raw, count):
+    """Known little-endian fields only. Each operand can share opcode bytes."""
+    if not raw or idaapi.inf_is_be():
+        return ()
+    word = int.from_bytes(raw, "little")
+    if mode == "Thumb" and len(raw) == 2:
+        if word & 0xE000 == 0x2000:  # MOV/CMP/ADD/SUB imm8
+            return ((1,), (0,))
+        if word & 0xF800 == 0xE000:  # B imm11
+            return ((0, 1),)
+    if len(raw) != 4:
+        return ()
+    if mode == "Thumb":
+        # IDA can fold MOVS Rd, #imm8 followed by LSLS Rd, Rd, #shift.
+        rd = (word >> 8) & 7
+        shift = word >> 16
+        if word & 0xF800 == 0x2000 and shift & 0xF83F == (rd << 3) | rd:
+            return ((1, 2), (0, 2, 3))
+        return ()
+    if mode == "ARM":
+        if word & 0x0FE00000 == 0x03A00000:  # MOV rotated immediate
+            return ((1,), (0, 1))
+        if word & 0x0E000000 == 0x0A000000:  # B/BL imm24
+            return ((0, 1, 2),)
+    if mode != "AArch64":
+        return ()
+    encoding = _aarch64_encoding(word)
+    if encoding is None:
+        return ()
+    name, fields = encoding
+    spans = tuple(tuple(range(lo // 8, hi // 8 + 1)) for lo, hi in fields)
+    if name == "ADR/ADRP":
+        return spans[0], spans[1] + spans[2]
+    if name == "TBZ/TBNZ":
+        return spans[0], spans[2] + (3,), spans[1]
+    if name == "LDP/STP":
+        return spans[0], spans[2], (0, 1, 2)
+    if name.startswith(("LDR/STR", "LDUR/STUR")):
+        if name == "LDR/STR (post-index)" and count == 3:
+            return spans
+        return spans[0], (0, 1, 2)
+    if name in ("logical (register)", "ADD/SUB (register)"):
+        if count == 2 and word & 0x7FE0FFE0 == 0x2A0003E0:  # MOV alias of ORR
+            return spans[0], spans[3]
+        return spans[0], spans[1], spans[3]
+    if name in ("ADD/SUB (immediate)", "logical (immediate)") and count == 2:
+        if word & 31 == 31 and word & (1 << 29):  # CMP/CMN/TST
+            return spans[1:]
+        return ()
+    if name in ("bitfield", "MADD/MSUB"):
+        return ()
+    return spans
 
-Quick Options:
-<#Enable wildcarding for operands, to improve stability of created signatures#Wildcards for operands:{cWildcardOperands}>
-<#Don't stop signature generation when reaching end of function#Continue when leaving function scope:{cContinueOutside}>
-<#Wildcard the whole instruction when the operand (usually a register) is encoded into the operator#Wildcard optimized / combined instructions:{cWildcardOptimized}>
-<#Opt-in -- show periodic 'Continue?' prompts while generating. Default is a wait-box with a Cancel button.#Enable continue prompt (opt-in):{cEnablePrompt}>
-<#Opt-in -- when you cancel a unique-signature search, output the partial signature (with match count) instead of nothing. Default off. (Issue #22)#Output partial signature on cancel (opt-in):{cOutputPartialOnCancel}>
-<#Opt-in -- scope to the segment containing the anchor instead of the whole database, so functions duplicated across segments (e.g. a boot section and a main section) can be signed. Creation checks uniqueness within that segment; Search is scoped to the segment under your cursor. (Issue #64)#Limit uniqueness and search to the containing segment (opt-in):{cScopeToSegment}>{cGroupOptions}>
 
-<Operand types...:{bOperandTypes}><Other options...:{bOtherOptions}>
-"""
+def _x86_operand_bytes(mode, raw, ops):
+    """Split IDA field starts at the next field. Only known opcodes imply ModRM."""
+    size = len(raw)
+    starts = sorted({op.offb for op in ops if 0 < op.offb < size} | {size})
+    spans = [set() for _ in ops]
+    for span, op in zip(spans, ops):
+        if 0 < op.offb < size:
+            span.update(range(op.offb, next(end for end in starts if end > op.offb)))
+    i = 0
+    while i < size and raw[i] in (
+        0x26,
+        0x2E,
+        0x36,
+        0x3E,
+        0x64,
+        0x65,
+        0x66,
+        0x67,
+        0xF0,
+        0xF2,
+        0xF3,
+    ):
+        i += 1
+    rex = i < size and mode == "x86-64" and 0x40 <= raw[i] <= 0x4F
+    if rex:
+        i += 1
+    if i >= size:
+        return spans
+    opcode = raw[i]
+    if (
+        (0x50 <= opcode <= 0x5F or 0xB0 <= opcode <= 0xBF)
+        and ops
+        and ops[0].type == idaapi.o_reg
+    ):
+        if rex and raw[i - 1] & 1:
+            spans[0].add(i - 1)
+        spans[0].add(i)
+    elif i + 1 < size and (
+        (opcode < 0x40 and opcode & 7 <= 3)
+        or opcode
+        in (
+            0x69,
+            0x6B,
+            0x80,
+            0x81,
+            0x83,
+            0x84,
+            0x85,
+            0x86,
+            0x87,
+            0x88,
+            0x89,
+            0x8A,
+            0x8B,
+            0x8D,
+            0xC6,
+            0xC7,
+            0xFF,
         )
-        controls = {
-            "cVersion": F.StringLabel(PLUGIN_VERSION),
-            "FormChangeCb": F.FormChangeCb(self.OnFormChange),
-            "rAction": F.RadGroupControl(
-                (
-                    "rCreateUniqueSig",
-                    "rFindXRefSig",
-                    "rCopyCode",
-                    "rSearchSignature",
-                    "rFindFunctionSig",
-                )
-            ),
-            "rOutputFormat": F.RadGroupControl(
-                ("rIDASig", "rx64DbgSig", "rByteArrayMaskSig", "rRawBytesBitmaskSig")
-            ),
-            "cGroupOptions": idaapi.Form.ChkGroupControl(
-                (
-                    "cWildcardOperands",
-                    "cContinueOutside",
-                    "cWildcardOptimized",
-                    "cEnablePrompt",
-                    "cOutputPartialOnCancel",
-                    "cScopeToSegment",
-                ),
-                # Bits: 1 (wildcards) + 4 (wildcard optimized). Bit 8 (enable
-                # prompt) and bit 16 (output partial on cancel) default OFF.
-                value=5,
-            ),
-            "bOperandTypes": F.ButtonInput(self.ConfigureOperandWildcardBitmask),
-            "bOtherOptions": F.ButtonInput(self.ConfigureOptions),
-        }
-        super().__init__(form_text, controls)
+    ):
+        for span, op in zip(spans, ops):
+            if op.type in (idaapi.o_reg, idaapi.o_displ, idaapi.o_phrase, idaapi.o_mem):
+                span.add(i + 1)
+                if (
+                    op.type != idaapi.o_reg
+                    and raw[i + 1] & 7 == 4
+                    and i + 2 < starts[0]
+                ):
+                    span.add(i + 2)  # SIB
+    return spans
 
-    def OnFormChange(self, fid: int) -> int:
-        """Optional form change handler; currently unused."""
-        return 1
 
-    def ConfigureOperandWildcardBitmask(self, code: int = 0) -> int:
-        form = ConfigureOperandWildcardBitmaskForm()
-        form.Compile()
-        ok = form.Execute()
-        if not ok:
-            return 0
-        return 1
+def _decode_group(ea: int, offset: int, size: int) -> _InstructionGroup | None:
+    insn = idaapi.insn_t()
+    if idaapi.decode_insn(insn, ea) != size:
+        return None
+    mode = _instruction_mode(ea)
+    operands, ops = [], []
+    for index, op in enumerate(insn):
+        if op.type == idaapi.o_void:
+            break
+        operand = idaapi.print_operand(ea, index)
+        text = idaapi.tag_remove(operand) if operand else ""
+        if text:
+            operands.append(text)
+            ops.append(op)
+    raw = idaapi.get_bytes(ea, size)
+    spans = ()
+    if raw and len(raw) == size:
+        if mode in ("ARM", "Thumb", "AArch64"):
+            spans = _arm_operand_bytes(mode, raw, len(ops))
+        elif mode in ("x86", "x86-64"):
+            spans = _x86_operand_bytes(mode, raw, ops)
+    if len(spans) != len(ops):
+        spans = [()] * len(ops)
+    return _InstructionGroup(
+        offset,
+        size,
+        idaapi.ua_mnem(ea) or "",
+        tuple(operands),
+        tuple(tuple(offset + i for i in sorted(span)) for span in spans),
+        mode,
+    )
 
-    def ConfigureOptions(self, code: int = 0) -> int:
-        """Launch the options configuration form."""
-        form = ConfigureOptionsForm()
-        form.Compile()
-        return form.ExecuteForm()
 
-    def __enter__(self) -> "SignatureMakerForm":
-        return self
+def _instruction_groups(address: int | None, length: int) -> list[_InstructionGroup]:
+    """Partition a signature at actual IDA item boundaries without decoding tails."""
+    groups = []
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.Free()
+    def append_raw(start, end):
+        for pos in range(start, end, 16):
+            groups.append(
+                _InstructionGroup(pos, min(16, end - pos), "Bytes", (), (), "Raw")
+            )
+
+    offset = raw_start = 0
+    while address is not None and offset < length:
+        ea = address + offset
+        try:
+            head = idaapi.get_item_head(ea)
+            if not isinstance(head, int) or head > ea:
+                break
+            size = idaapi.get_item_size(head)
+            if not isinstance(size, int) or head + size <= ea:
+                offset += 1
+                continue
+            if head + size > address + length:
+                break
+            if head == ea and is_address_marked_as_code(ea):
+                group = _decode_group(ea, offset, size)
+                if group is not None:
+                    append_raw(raw_start, offset)
+                    groups.append(group)
+                    raw_start = offset + size
+            offset = head + size - address
+        except (AttributeError, TypeError, ValueError, RuntimeError, OverflowError):
+            # A database can disappear while the floating window is still open.
+            break
+    append_raw(raw_start, length)
+    return groups
+
+
+def _wildcard_operand_specs():
+    """Return ``(common, arch, has_aarch64_fields)`` operand checkbox specs."""
+    common = (
+        (1, "General register", "al, ax, es, ds..."),
+        (2, "Direct memory reference", "DATA"),
+        (3, "Memory [base + index]", ""),
+        (4, "Memory [base + index + disp]", ""),
+        (5, "Immediate value", ""),
+        (6, "Immediate far address", "CODE"),
+        (7, "Immediate near address", "CODE"),
+    )
+    proc_arch = idaapi.ph_get_id()
+    if proc_arch == idaapi.PLFM_386:
+        arch = (
+            (8, "Trace register", ""),
+            (9, "Debug register", ""),
+            (10, "Control register", ""),
+            (11, "Floating point register", ""),
+            (12, "MMX register", ""),
+            (13, "XMM register", ""),
+            (14, "YMM register", ""),
+            (15, "ZMM register", ""),
+            (16, "Opmask register", ""),
+        )
+        return common, arch, False
+    if proc_arch == idaapi.PLFM_ARM:
+        arch = (
+            (8, "(Unused)", ""),
+            (9, "Register list", "LDM/STM"),
+            (10, "Coprocessor register list", "CDP"),
+            (11, "Coprocessor register", "LDC/STC"),
+            (12, "Floating point register list", ""),
+            (13, "Arbitrary operand text", ""),
+            (14, "ARM condition operand", ""),
+        )
+        return common, arch, bool(idaapi.inf_is_64bit())
+    if proc_arch == idaapi.PLFM_PPC:
+        arch = (
+            (8, "Special purpose register", ""),
+            (9, "Two FPRs", ""),
+            (10, "SH & MB & ME", ""),
+            (11, "crfield", ""),
+            (12, "crbit", ""),
+            (13, "Device control register", ""),
+        )
+        return common, arch, False
+    return common, (), False
 
 
 class _ActionHandler(idaapi.action_handler_t):
@@ -6017,17 +7312,20 @@ class _ActionHandler(idaapi.action_handler_t):
 
 
 class _PopupHook(idaapi.UI_Hooks):
-    """Hook used to attach actions to IDA pop-ups."""
+    """Hook attaching an ordered list of actions (with separators) to popups."""
 
     def __init__(
         self,
-        action_name: str,
+        action_names,
         predicate=None,
         widget_populator=None,
         category: typing.Optional[str] = None,
     ) -> None:
         super().__init__()
-        self.action_name = action_name
+        if isinstance(action_names, str):
+            action_names = (action_names,)
+        #: Ordered action names; None entries request a menu separator.
+        self.action_names = tuple(action_names)
         self.predicate = predicate or self.is_disassembly_widget
         self.widget_populator = widget_populator or self._default_populator
         self.category = category
@@ -6038,15 +7336,24 @@ class _PopupHook(idaapi.UI_Hooks):
         return idaapi.get_widget_type(widget) == idaapi.BWN_DISASM
 
     def term(self) -> None:
-        idaapi.unregister_action(self.action_name)
+        for name in self.action_names:
+            if name is not None:
+                idaapi.unregister_action(name)
 
     @staticmethod
     def _default_populator(instance, widget, popup_handle, ctx) -> None:
-        if instance.predicate(widget, popup_handle, ctx):
-            args = [widget, popup_handle, instance.action_name]
-            if instance.category:
-                args.append(f"{instance.category}/")
-            idaapi.attach_action_to_popup(*args)
+        if not instance.predicate(widget, popup_handle, ctx):
+            return
+        path = f"{instance.category}/" if instance.category else None
+        for name in instance.action_names:
+            args = [widget, popup_handle, name]
+            if path:
+                args.append(path)
+            # name=None attaches a separator at the given path. Guarded so an
+            # API refusal degrades to grouped-without-separators instead of
+            # breaking the whole popup.
+            with contextlib.suppress(Exception):
+                idaapi.attach_action_to_popup(*args)
 
     def finish_populating_widget_popup(self, widget, popup_handle, ctx=None) -> None:
         return self.widget_populator(self, widget, popup_handle, ctx)
@@ -6057,23 +7364,32 @@ class SigMakerPlugin(idaapi.plugin_t):
 
     flags = idaapi.PLUGIN_KEEP
     comment = f"{PLUGIN_NAME} v{PLUGIN_VERSION} for IDA Pro by {PLUGIN_AUTHOR}"
-    help = "Select location in disassembly and press CTRL+ALT+S to open menu"
+    help = "Ctrl-Alt-S opens SigMaker. Ctrl-Alt-F opens signature search."
     wanted_name = PLUGIN_NAME
     wanted_hotkey = "Ctrl-Alt-S"
 
-    ACTION_SHOW_SIGMAKER: str = "pysigmaker:show"
+    ACTION_CREATE_CURSOR: str = "pysigmaker:create_cursor"
+    ACTION_CREATE_FUNCTION: str = "pysigmaker:create_function"
+    ACTION_FUNCTION_ENTRY: str = "pysigmaker:function_entry"
+    ACTION_ENTIRE_FUNCTION: str = "pysigmaker:entire_function"
+    ACTION_CREATE_XREFS: str = "pysigmaker:create_xrefs"
+    ACTION_COPY_SELECTION: str = "pysigmaker:copy_selection"
+    ACTION_SEARCH: str = "pysigmaker:search"
+    ACTION_SETTINGS: str = "pysigmaker:settings"
+    ACTION_SHOW: str = "pysigmaker:show"
     ACTION_START_PROFILING: str = "pysigmaker:start_profiling"
     ACTION_STOP_PROFILING: str = "pysigmaker:stop_profiling"
     ACTION_PSEUDOCODE_SELECTION_SIG: str = "pysigmaker:pseudocode_selection_sig"
     ACTION_PSEUDOCODE_FUNCTION_SIG: str = "pysigmaker:pseudocode_function_sig"
     ACTION_CROSS_BUILD_SIG: str = "pysigmaker:cross_build_sig"
 
-    #: Settings from the last dialog run, reused by the right-click actions
-    #: that skip the dialog. None until the dialog has been opened once.
-    _last_config: typing.Optional[SigMakerConfig] = None
-
     def init(self) -> int:
         _Speedups.show_remediation()
+        self._recent = RecentSignatures()
+        self._settings_store: SettingsStore = RegistrySettingsStore()
+        stored = self._settings_store.load()
+        if stored.wildcard_policy_mask != _SETTINGS_UNSET_MASK:
+            WildcardPolicy.set_current(stored.operand_policy())
         self._register_actions()
         # Attach actions to the disassembly right-click popup via live UI
         # hooks rather than a one-shot attach_action_to_menu at init. The
@@ -6082,9 +7398,25 @@ class SigMakerPlugin(idaapi.plugin_t):
         # does, and as d810 does for its submenu) is the reliable pattern.
         # The profiling actions live under a "SigMaker/" submenu.
         self._hooks = self._init_hooks(
-            _PopupHook(self.ACTION_SHOW_SIGMAKER, category="SigMaker"),
-            _PopupHook(self.ACTION_START_PROFILING, category="SigMaker"),
-            _PopupHook(self.ACTION_STOP_PROFILING, category="SigMaker"),
+            _PopupHook(
+                (
+                    self.ACTION_CREATE_CURSOR,
+                    self.ACTION_CREATE_FUNCTION,
+                    self.ACTION_FUNCTION_ENTRY,
+                    self.ACTION_ENTIRE_FUNCTION,
+                    self.ACTION_CREATE_XREFS,
+                    self.ACTION_COPY_SELECTION,
+                    None,
+                    self.ACTION_SEARCH,
+                    None,
+                    self.ACTION_SETTINGS,
+                    self.ACTION_SHOW,
+                    None,
+                    self.ACTION_START_PROFILING,
+                    self.ACTION_STOP_PROFILING,
+                ),
+                category="SigMaker",
+            ),
             # Issue #100: only offered where it works (AArch64 for now).
             _PopupHook(
                 self.ACTION_CROSS_BUILD_SIG,
@@ -6118,39 +7450,118 @@ class SigMakerPlugin(idaapi.plugin_t):
         for hook in hooks:
             hook.unhook()
 
-    def _register_actions(self) -> None:
-        self._deregister_actions()
-        idaapi.register_action(
-            idaapi.action_desc_t(
-                self.ACTION_SHOW_SIGMAKER,
-                "SigMaker",
-                _ActionHandler(self.run),
-                # No hotkey here: wanted_hotkey already binds Ctrl-Alt-S to the
-                # Edit/Plugins/Signature Maker (py) entry. Binding it again on
-                # this action makes IDA flag a shortcut conflict and disable one.
+    def _action_specs(self):
+        """(id, label, hotkey, tooltip, handler, always_enabled)."""
+        return (
+            (
+                self.ACTION_CREATE_CURSOR,
+                "Signature at cursor",
                 None,
-                "Show the signature maker dialog.",
-                154,
-            )
-        )
-        idaapi.register_action(
-            idaapi.action_desc_t(
+                "Create a unique signature for the current address.",
+                self._action_create_cursor,
+                False,
+            ),
+            (
+                self.ACTION_CREATE_FUNCTION,
+                "Shortest unique in function",
+                None,
+                "Shortest unique signature inside the current function.",
+                self._action_create_function,
+                False,
+            ),
+            (
+                self.ACTION_FUNCTION_ENTRY,
+                "From function entry",
+                None,
+                "Grow a unique signature from the function start.",
+                self._action_function_entry,
+                False,
+            ),
+            (
+                self.ACTION_ENTIRE_FUNCTION,
+                "Entire function",
+                None,
+                "Generate a complete signature for each function chunk.",
+                self._action_entire_function,
+                False,
+            ),
+            (
+                self.ACTION_CREATE_XREFS,
+                "Xref signatures",
+                None,
+                "Shortest signatures referencing the current address.",
+                self._action_create_xrefs,
+                False,
+            ),
+            (
+                self.ACTION_COPY_SELECTION,
+                "Copy selection as signature",
+                None,
+                "Format the selected byte range as a signature.",
+                self._action_copy_selection,
+                False,
+            ),
+            (
+                self.ACTION_SEARCH,
+                "Search for signature...",
+                "Ctrl-Alt-F",
+                "Search the database for a signature in any supported format.",
+                self._action_search,
+                False,
+            ),
+            (
+                self.ACTION_SETTINGS,
+                "Settings...",
+                None,
+                "SigMaker preferences (persisted).",
+                self._action_settings,
+                True,
+            ),
+            (
+                self.ACTION_SHOW,
+                "Show SigMaker",
+                None,
+                "Open the SigMaker window.",
+                self._action_show,
+                True,
+            ),
+            (
                 self.ACTION_START_PROFILING,
                 "Start Profiling",
-                _ActionHandler(self._action_start_profiling, always_enabled=True),
                 None,
                 "Start a cProfile session capturing subsequent SigMaker activity.",
-            )
-        )
-        idaapi.register_action(
-            idaapi.action_desc_t(
+                self._action_start_profiling,
+                True,
+            ),
+            (
                 self.ACTION_STOP_PROFILING,
                 "Stop Profiling",
-                _ActionHandler(self._action_stop_profiling, always_enabled=True),
                 None,
                 "Stop the active cProfile session and write the dump to the user IDA dir.",
-            )
+                self._action_stop_profiling,
+                True,
+            ),
         )
+
+    def _register_actions(self) -> None:
+        for surface in (SigMakerDialog.shown(), SigMakerSearchDialog.shown()):
+            if surface is not None:
+                surface._content._search_timer.stop()
+                surface._dialog.close()
+        self._deregister_actions()
+        for name, label, hotkey, tooltip, handler, always in self._action_specs():
+            idaapi.register_action(
+                idaapi.action_desc_t(
+                    name,
+                    label,
+                    _ActionHandler(handler, always_enabled=always),
+                    hotkey,
+                    tooltip,
+                    154,
+                )
+            )
+        # Outside the spec table: these two are gated to the decompiler
+        # view, which the table has no column for.
         idaapi.register_action(
             idaapi.action_desc_t(
                 self.ACTION_PSEUDOCODE_SELECTION_SIG,
@@ -6191,12 +7602,26 @@ class SigMakerPlugin(idaapi.plugin_t):
         )
 
     def _deregister_actions(self) -> None:
-        idaapi.unregister_action(self.ACTION_SHOW_SIGMAKER)
-        idaapi.unregister_action(self.ACTION_START_PROFILING)
-        idaapi.unregister_action(self.ACTION_STOP_PROFILING)
+        for spec in self._action_specs():
+            idaapi.unregister_action(spec[0])
         idaapi.unregister_action(self.ACTION_PSEUDOCODE_SELECTION_SIG)
         idaapi.unregister_action(self.ACTION_PSEUDOCODE_FUNCTION_SIG)
         idaapi.unregister_action(self.ACTION_CROSS_BUILD_SIG)
+
+    def _action_settings(self, ctx=None) -> None:
+        previous_scope = self._settings_store.load().scope_to_segment
+        main = SigMakerDialog.shown()
+        parent = main._dialog if main is not None else None
+        if not SettingsDialog.edit(self._settings_store, parent=parent):
+            return
+        settings = self._settings_store.load()
+        if main is not None:
+            main._content._project_page.cache.set_limit(settings.project_cache_mib)
+        scope = settings.scope_to_segment
+        if scope != previous_scope:
+            for surface in (main, SigMakerSearchDialog.shown()):
+                if surface is not None:
+                    surface._content._segment_only.setChecked(scope)
 
     def _action_start_profiling(self, ctx=None) -> None:
         start_profiling()
@@ -6205,99 +7630,263 @@ class SigMakerPlugin(idaapi.plugin_t):
         stop_profiling()
 
     def run(self, ctx) -> None:
-        """Entry point called when the user activates the plugin."""
-        with SignatureMakerForm() as form:
-            form.Compile()
-            ok = form.Execute()
-            if not ok:
-                return
+        """Edit > Plugins entry point: opens the SigMaker window."""
+        self._action_show()
 
-            action = Action(int(form.rAction.value))  # type: ignore
-            output_format = form.rOutputFormat.value  # type: ignore
-            wildcard_operands = bool(form.cGroupOptions.value & 1)  # type: ignore
-            continue_outside_of_function = bool(form.cGroupOptions.value & 2)  # type: ignore
-            wildcard_optimized = bool(form.cGroupOptions.value & 4)  # type: ignore
-            enable_continue_prompt = bool(form.cGroupOptions.value & 8)  # type: ignore
-            output_partial_on_cancel = bool(form.cGroupOptions.value & 16)  # type: ignore
-            scope_to_segment = bool(form.cGroupOptions.value & 32)  # type: ignore
+    def _action_create_cursor(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_create_unique, settings.to_config())
+        self._append_settings_line(settings)
 
-        # Create SigMakerConfig
-        config = SigMakerConfig(
-            output_format=SignatureType.at(int(output_format)),
-            wildcard_operands=wildcard_operands,
-            continue_outside_of_function=continue_outside_of_function,
-            wildcard_optimized=wildcard_optimized,
-            enable_continue_prompt=enable_continue_prompt,
-            output_partial_on_cancel=output_partial_on_cancel,
-            scope_to_segment=scope_to_segment,
-        )
-        self._last_config = config
+    def _action_create_function(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._run_find_function_sig, settings.to_config())
+        self._append_settings_line(settings)
 
-        ui_token = _UI_SERVICES_CTX.set(_ida_ui_services())
-        try:
-            if action == Action.CREATE_UNIQUE:
-                ea = idaapi.get_screen_ea()
-                policy = (
-                    GenerationPolicy.permissive()
-                    if config.output_partial_on_cancel
-                    else GenerationPolicy.strict()
-                )
-                # ProgressBox inside UniqueSignatureGenerator.generate owns
-                # the wait box; no outer wrapper needed.
-                signature = SignatureMaker().make_signature(
-                    ea, config, policy=policy
-                )
-                signature.display(config)
-            elif action == Action.FIND_XREF:
-                ea = idaapi.get_screen_ea()
-                signatures = XrefFinder().find_xrefs(ea, config)
-                signatures.display(cfg=config)
-            elif action == Action.COPY_RANGE:
-                start, end = self.get_selected_addresses(idaapi.get_current_viewer())
-                if start and end:
-                    with ProgressDialog(
-                        "Copy selected code\n\n"
-                        "Building a signature for the selected address "
-                        "range.\n\n"
-                        "Press Cancel to stop"
-                    ):
-                        signature = SignatureMaker().make_signature(
-                            start, config, end=end
-                        )
-                    signature.display(config)
-                else:
-                    idaapi.msg("Select a range to copy the code!\n")
-            elif action == Action.SEARCH:
-                input_signature = idaapi.ask_str(
-                    "", idaapi.HIST_SRCH, "Enter a signature"
-                )
-                if input_signature:
-                    # Reuse the "containing segment" opt-in to scope the search
-                    # to the segment under the cursor (issue #64).
-                    scope_ea = (
-                        idaapi.get_screen_ea()
-                        if config.scope_to_segment
-                        else None
+    def _action_function_entry(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_function_entry, settings.to_config())
+        self._append_settings_line(settings)
+
+    def _action_entire_function(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_entire_function, settings.to_config())
+        self._append_settings_line(settings)
+
+    def _action_create_xrefs(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+
+        def run_and_publish(cfg: SigMakerConfig) -> None:
+            ea = idaapi.get_screen_ea()
+            signatures = XrefFinder().find_xrefs(ea, cfg)
+            signatures.display(cfg=cfg)
+            panel = self._result_surface()
+            if panel is not None:
+                top = signatures.signatures[: cfg.print_top_x]
+                rows = [
+                    (
+                        int(gen.address),
+                        f"{int(gen.address):#x}",
+                        f"{len(gen.signature)} bytes",
+                        format(gen.signature, settings.preferred_format.value),
                     )
-                    searcher = SignatureSearcher.from_signature(input_signature)
-                    results = searcher.search(scope_ea=scope_ea)
-                    results.display()
-                else:
-                    idaapi.msg("No signature entered!\n")
-            elif action == Action.FIND_FUNCTION_SIG:
-                self._run_find_function_sig(config)
-            else:
-                idaapi.msg("Invalid action!\n")
-        except Unexpected as e:
-            idaapi.msg(f"Error: {str(e)}\n")
-        except UserCanceledError:
-            # User cancellation is expected, not an error
-            idaapi.msg("Operation canceled by user\n")
-        except Exception as e:
-            LOGGER.error("Exception occurred: %s%s%s", e, os.linesep, traceback.format_exc())
+                    for gen in top
+                    if gen.address is not None
+                ]
+                panel.show_rows(
+                    f"Xref signatures into {ea:#x} "
+                    f"({len(signatures.signatures)} found)",
+                    rows,
+                )
+
+        self._run_with_ui(run_and_publish, settings.to_config())
+        self._append_settings_line(settings)
+
+    def _action_shortest_selection(self, ctx=None) -> None:
+        self._unique_selection(start_only=False)
+
+    def _action_selection_start(self, ctx=None) -> None:
+        self._unique_selection(start_only=True)
+
+    def _unique_selection(self, *, start_only: bool) -> None:
+        with self._action_scope():
+            selected, start, end = idaapi.read_range_selection(idaapi.get_current_viewer())
+            if not selected or end <= start:
+                raise Unexpected("Select an address range first.")
+            settings = self._settings_store.load()
+            cfg = settings.to_config()
+            if start_only:
+                end = min(end, start + cfg.max_single_signature_length)
+            if cfg.scope_to_segment:
+                scope = SignatureSearcher._scope_for_ea(start)
+                if scope is not None:
+                    end = min(end, scope[1])
+            _require_initialized_bytes(start, end - start, "selection")
+            bounds = types.SimpleNamespace(start_ea=start, end_ea=end)
+            generator = MinimalFunctionSignatureGenerator(
+                InstructionProcessor(OperandProcessor()), CheckContinuePrompt(enable_prompt=False)
+            )
+            with _cfg_policy_scope(cfg):
+                result = generator._generate(bounds, cfg, selection=True, start_only=start_only)
+            offset = int(result.address) - start
+            label = "Selection start" if start_only else "Shortest unique in selection"
+            context = f"{label} · +{offset:#x} · {len(result.signature)} bytes"
+            idaapi.msg(f"{context}\n")
+            result.display(cfg)
+            self._print_other_formats(result, cfg)
+            self._publish_to_panel(result, settings, context=context)
+
+    def _action_copy_selection(self, ctx=None) -> None:
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_copy_selection, settings.to_config())
+        self._append_settings_line(settings)
+
+    def _action_search(self, ctx=None) -> None:
+        surface = (
+            SigMakerDialog.show(self)
+            if SigMakerDialog.shown() is not None
+            else SigMakerSearchDialog.show(self)
+        )
+        if surface is not None:
+            surface.focus_search()
             return
-        finally:
-            _UI_SERVICES_CTX.reset(ui_token)
+        settings = self._settings_store.load()
+        self._run_with_ui(self._do_search, settings.to_config())
+
+    def _action_show(self, ctx=None) -> None:
+        if SigMakerDialog.show(self) is None:
+            idaapi.msg(
+                "SigMaker window unavailable (no GUI/Qt); "
+                "use the right-click menu actions.\n"
+            )
+
+    def _result_surface(self):
+        """The SigMaker window, only if it is already open.
+
+        Create verbs never open UI on their own. Large full selections
+        stay in the editor when it is open.
+        """
+        return SigMakerDialog.shown()
+
+    def _append_settings_line(self, settings: SigMakerSettings) -> None:
+        idaapi.msg(f"  (settings: {settings_summary(settings)})\n")
+
+    def _publish_to_panel(
+        self, result: GeneratedSignature, settings: SigMakerSettings, *, context: str = ""
+    ) -> None:
+        if (
+            result.signature
+            and result.address is not None
+            and result.status == GenerationStatus.UNIQUE
+        ):
+            self._recent.add(
+                int(result.address),
+                format(result.signature, settings.preferred_format.value),
+            )
+        surface = self._result_surface()
+        if surface is not None:
+            if context:
+                surface.show_signature_result(result, settings, context=context)
+            else:
+                surface.show_signature_result(result, settings)
+
+    def _publish_range(self, result: GeneratedSignature, start: int) -> None:
+        # Selections have an origin for decoding, but no uniqueness guarantee.
+        surface = self._result_surface()
+        if surface is not None:
+            surface.show_signature_result(
+                dataclasses.replace(result, address=Match(start)),
+                self._settings_store.load(),
+                unchecked_range=True,
+            )
+
+    def _print_other_formats(
+        self, result: GeneratedSignature, cfg: SigMakerConfig
+    ) -> None:
+        """Print every format except the preferred one under the main line."""
+        if not result.signature or result.status != GenerationStatus.UNIQUE:
+            return
+        for fmt, label in _FORMAT_LABELS.items():
+            if fmt != cfg.output_format:
+                idaapi.msg(f"  {label}: {format(result.signature, fmt.value)}\n")
+
+    def _run_with_ui(self, fn, cfg: SigMakerConfig) -> None:
+        """Install interactive UI services and normalize error reporting."""
+        with self._action_scope():
+            fn(cfg)
+
+    def _do_function_entry(self, cfg: SigMakerConfig) -> None:
+        pfn = idaapi.get_func(idaapi.get_screen_ea())
+        if pfn is None:
+            raise Unexpected("Place cursor inside a function first.")
+        bounded = dataclasses.replace(cfg, continue_outside_of_function=False)
+        self._generate_unique(
+            int(pfn.start_ea), bounded, context="From function entry", end=int(pfn.end_ea)
+        )
+
+    def _do_entire_function(self, cfg: SigMakerConfig) -> None:
+        pfn = idaapi.get_func(idaapi.get_screen_ea())
+        if pfn is None:
+            raise Unexpected("Place cursor inside a function first.")
+        with ProgressDialog("Generating entire function…"):
+            results = _function_signatures(pfn, cfg)
+        if len(results) == 1:
+            results[0].display(cfg)
+            self._print_other_formats(results[0], cfg)
+        else:
+            idaapi.msg("Split function. Each chunk is a separate pattern. Clipboard unchanged.\n")
+            for index, result in enumerate(results, 1):
+                text = format(result.signature, cfg.output_format.value)
+                idaapi.msg(f"Chunk {index}/{len(results)} at {result.address}: {text}\n")
+        surface = self._result_surface()
+        if surface is not None:
+            surface.show_function_chunks(results, self._settings_store.load())
+
+    def _do_create_unique(self, cfg: SigMakerConfig) -> None:
+        self._generate_unique(idaapi.get_screen_ea(), cfg)
+
+    def _generate_unique(
+        self, ea: int, cfg: SigMakerConfig, *, context: str = "", end: int | None = None
+    ) -> None:
+        policy = (
+            GenerationPolicy.permissive()
+            if cfg.output_partial_on_cancel
+            else GenerationPolicy.strict()
+        )
+        # ProgressBox inside UniqueSignatureGenerator.generate owns the
+        # wait box; no outer wrapper needed.
+        signature = SignatureMaker().make_signature(ea, cfg, policy=policy)
+        if end is not None and ea + len(signature.signature) > end:
+            raise Unexpected("Signature exceeds function entry chunk")
+        signature.display(cfg)
+        self._print_other_formats(signature, cfg)
+        self._publish_to_panel(signature, self._settings_store.load(), context=context)
+
+    def _do_find_xrefs(self, cfg: SigMakerConfig) -> None:
+        ea = idaapi.get_screen_ea()
+        signatures = XrefFinder().find_xrefs(ea, cfg)
+        signatures.display(cfg=cfg)
+
+    def _do_copy_selection(self, cfg: SigMakerConfig) -> None:
+        start, end = self.get_selected_addresses(idaapi.get_current_viewer())
+        if start is not None and end is not None and end > start:
+            with ProgressDialog(
+                "Copy selected code\n\n"
+                "Building a signature for the selected address "
+                "range.\n\n"
+                "Press Cancel to stop"
+            ):
+                in_editor = self._result_surface() is not None
+                if in_editor:
+                    _require_initialized_bytes(start, end - start, "selection")
+                    generator = RangeSignatureGenerator(InstructionProcessor(OperandProcessor()))
+                    with _cfg_policy_scope(cfg):
+                        sig = generator._untrimmed(start, end, cfg, clip_end=True)
+                    if len(sig) != end - start:
+                        raise Unexpected("Could not read the entire selection")
+                    signature = GeneratedSignature(sig)
+                else:
+                    signature = SignatureMaker().make_signature(start, cfg, end=end)
+            if in_editor and end - start > 512:
+                self._publish_range(signature, start)
+                return
+            signature.display(cfg)
+            self._print_other_formats(signature, cfg)
+            self._publish_range(signature, start)
+        else:
+            idaapi.msg("Select a range to copy the code!\n")
+
+    def _do_search(self, cfg: SigMakerConfig) -> None:
+        input_signature = idaapi.ask_str("", idaapi.HIST_SRCH, "Enter a signature")
+        if input_signature:
+            # Reuse the "containing segment" opt-in to scope the search
+            # to the segment under the cursor (issue #64).
+            scope_ea = idaapi.get_screen_ea() if cfg.scope_to_segment else None
+            searcher = SignatureSearcher.from_signature(input_signature)
+            results = searcher.search(scope_ea=scope_ea)
+            results.display()
+        else:
+            idaapi.msg("No signature entered!\n")
 
     def _run_find_function_sig(self, config: SigMakerConfig) -> None:
         """Action.FIND_FUNCTION_SIG: shortest unique sig within the function,
@@ -6308,7 +7897,12 @@ class SigMakerPlugin(idaapi.plugin_t):
             idaapi.msg("Place cursor inside a function first.\n")
             return
 
-        if self._print_shortest_function_signature(pfn, config) is not None:
+        result = self._print_shortest_function_signature(pfn, config)
+        if result is not None:
+            offset = int(result.address) - int(pfn.start_ea)
+            self._publish_to_panel(
+                result, self._settings_store.load(), context=f"Shortest unique · +{offset:#x}"
+            )
             return
         idaapi.msg(
             f"No unique signature inside function "
@@ -6325,6 +7919,7 @@ class SigMakerPlugin(idaapi.plugin_t):
                 f"Xref signature into {hex(pfn.start_ea)} (from {best.address}):\n"
             )
             best.display(config)
+            self._publish_to_panel(best, self._settings_store.load())
         else:
             idaapi.msg(
                 f"No unique signature found for function {hex(pfn.start_ea)} "
@@ -6350,9 +7945,9 @@ class SigMakerPlugin(idaapi.plugin_t):
             _UI_SERVICES_CTX.reset(ui_token)
 
     def _quick_config(self) -> SigMakerConfig:
-        """Config for the actions that skip the dialog: whatever the dialog was
-        last run with, else its defaults."""
-        return self._last_config or SigMakerConfig.quick_defaults()
+        """Config for the pseudocode right-click actions: the persisted
+        settings, same as every other verb reads."""
+        return self._settings_store.load().to_config()
 
     def _action_pseudocode_selection_sig(self, ctx=None) -> None:
         """Right-click with a pseudocode selection: signature for exactly the
@@ -6384,6 +7979,8 @@ class SigMakerPlugin(idaapi.plugin_t):
                     start_ea, config, end=end_ea
                 )
             signature.display(config)
+            self._print_other_formats(signature, config)
+            self._publish_range(signature, start_ea)
             self._report_uniqueness(signature, config, scope_ea=start_ea)
 
     def _action_pseudocode_function_sig(self, ctx=None) -> None:
@@ -6491,6 +8088,8 @@ class SigMakerPlugin(idaapi.plugin_t):
         function_sig = self._print_shortest_function_signature(pfn, config)
         if function_sig is None:
             idaapi.msg(f"No unique signature inside function {hex(pfn.start_ea)}\n")
+        else:
+            self._publish_to_panel(function_sig, self._settings_store.load())
 
         # XrefFinder opens its own bounded preflight wait box, then each
         # candidate generator owns its cancelable wait box.
@@ -6507,6 +8106,10 @@ class SigMakerPlugin(idaapi.plugin_t):
             idaapi.msg("Copied the function signature to the clipboard.\n")
 
     def term(self) -> None:
+        for surface in (SigMakerDialog.shown(), SigMakerSearchDialog.shown()):
+            if surface is not None:
+                surface._content._search_timer.stop()
+                surface._dialog.close()
         self._deregister_actions()
         self._deinit_hooks(*self._hooks)
 
@@ -6526,8 +8129,8 @@ class SigMakerPlugin(idaapi.plugin_t):
             start_ea = p0.at.toea()
             end_ea = p1.at.toea()
             if start_ea == end_ea:
-                start_ea = idc.get_item_head(start_ea)
-                end_ea = idc.get_item_end(start_ea)
+                start_ea = idaapi.get_item_head(start_ea)
+                end_ea = idaapi.get_item_end(start_ea)
                 return start_ea, end_ea
 
         start_ea = idaapi.get_screen_ea()
@@ -6542,10 +8145,22 @@ class SigMakerPlugin(idaapi.plugin_t):
             )
             end_ea = None
         if end_ea is None:
-            end_ea = idc.get_item_end(start_ea)
+            end_ea = idaapi.get_item_end(start_ea)
             idaapi.msg(f"No end address selected, using line end: 0x{end_ea:X}")
 
         return start_ea, end_ea
+
+
+# Keep plugin and embedder imports stable across the UI modules.
+from ._project_ui import _ProjectCache, _ProjectPage, _ProjectRead, _project_worker_types
+from ._editor import _SignatureEditor
+from ._window import (
+    SettingsDialog,
+    SigMakerContent,
+    SigMakerDialog,
+    SigMakerSearchDialog,
+    WildcardOperandsDialog,
+)
 
 
 def PLUGIN_ENTRY() -> SigMakerPlugin:

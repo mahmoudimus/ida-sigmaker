@@ -15,11 +15,16 @@ concurrency:
     cancel-in-progress: true
 
 permissions:
-    contents: write
+    contents: read
 
 jobs:
-    release:
+    prepare:
         runs-on: ubuntu-latest
+        outputs:
+            tag: ${{ steps.version.outputs.tag }}
+            ref: ${{ steps.version.outputs.ref }}
+            version: ${{ steps.version.outputs.version }}
+            already: ${{ steps.guard.outputs.already }}
         steps:
             - name: Resolve release tag
               id: version
@@ -48,35 +53,52 @@ jobs:
                   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                   TAG: ${{ steps.version.outputs.tag }}
               run: |
-                  if gh release view "$TAG" >/dev/null 2>&1; then
+                  if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
                     echo "already=true" >> "$GITHUB_OUTPUT"
                   else
                     echo "already=false" >> "$GITHUB_OUTPUT"
                   fi
 
-            - name: Checkout release tag
-              if: ${{ steps.guard.outputs.already == 'false' }}
-              uses: actions/checkout@v5
-              with:
-                  ref: ${{ steps.version.outputs.ref }}
-                  fetch-tags: true
+    standalone:
+        needs: prepare
+        if: needs.prepare.outputs.already == 'false'
+        uses: ./.github/workflows/standalone.yml
+        with:
+            ref: ${{ needs.prepare.outputs.ref }}
 
-            - name: Create standalone sigmaker.py
-              if: ${{ steps.guard.outputs.already == 'false' }}
-              run: cp src/sigmaker/__init__.py sigmaker.py
+    release:
+        needs: [prepare, standalone]
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+              with:
+                  ref: ${{ needs.prepare.outputs.ref }}
+                  persist-credentials: false
+                  sparse-checkout: CHANGELOG.md
+                  sparse-checkout-cone-mode: false
+
+            - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+              with:
+                  name: sigmaker-standalone
+                  path: dist
+
+            - name: Verify the tested plugin before publishing
+              env:
+                  SHA256: ${{ needs.standalone.outputs.sha256 }}
+              run: echo "$SHA256  dist/sigmaker.py" | sha256sum --check
 
             - name: Read changelog section
               id: changelog
-              if: ${{ steps.guard.outputs.already == 'false' }}
               uses: mindsers/changelog-reader-action@1faaf50aa09d5793d9a100819973df801febfb31
               with:
-                  version: ${{ steps.version.outputs.version }}
+                  version: ${{ needs.prepare.outputs.version }}
                   path: ./CHANGELOG.md
 
             - name: Create release body
-              if: ${{ steps.guard.outputs.already == 'false' }}
               env:
-                  VERSION: ${{ steps.version.outputs.version }}
+                  VERSION: ${{ needs.prepare.outputs.version }}
                   CHANGES_FILE: ${{ steps.changelog.outputs.changes_file }}
               run: |
                   {
@@ -107,15 +129,15 @@ jobs:
                   } > release_body.md
 
             - name: Publish GitHub release
-              if: ${{ steps.guard.outputs.already == 'false' }}
-              uses: softprops/action-gh-release@v2
+              uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
               with:
-                  files: sigmaker.py
-                  tag_name: ${{ steps.version.outputs.tag }}
-                  name: ${{ steps.version.outputs.tag }}
+                  files: dist/sigmaker.py
+                  fail_on_unmatched_files: true
+                  tag_name: ${{ needs.prepare.outputs.tag }}
+                  name: ${{ needs.prepare.outputs.tag }}
                   body_path: release_body.md
                   draft: false
                   generate_release_notes: false
-                  prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+                  prerelease: ${{ contains(needs.prepare.outputs.version, '-') }}
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -261,16 +261,22 @@ beside it to run a different mode. Selecting a range defaults to **Entire
 selection**. The button repeats your chosen selection mode until the range
 changes.
 
+![Create tab with the Generate dropdown menu open](assets/ux/generate-menu.png)
+
+| Settings | Wildcardable Operands | About |
+| --- | --- | --- |
+| ![Settings dialog showing SIMD status](assets/ux/settings.png) | ![Two-column Wildcardable Operands dialog](assets/ux/operands.png) | ![About dialog showing version and SIMD status](assets/ux/about.png) |
+
 | Mode | What it generates |
 | --- | --- |
 | **At cursor** | A pattern starting at the cursor that grows until unique. |
 | **Shortest unique in function** | The shortest unique pattern in the entry chunk. The editor shows its offset from the function entry. If no pattern qualifies, SigMaker tries cross-references. |
 | **From function entry** | A pattern starting at the function entry that grows until unique, without leaving the entry chunk. |
-| **Entire function** | A full-length pattern for each function chunk, even if a shorter prefix is unique. |
+| **Entire function** | A full-length pattern for each function chunk, even if a shorter prefix is unique. ([Screenshot](assets/ux/entire-function.png) · [Split function](assets/ux/split-function.png)) |
 | **From cross-references** | Signatures for instructions that reference the cursor address. |
-| **Entire selection** | A pattern covering every selected byte, even if a shorter prefix is unique. |
-| **Shortest unique in selection** | A unique pattern anywhere within the range. The editor shows its offset from the selection start. |
-| **Unique from selection start** | A pattern that grows from the first selected byte until unique, staying inside the selection. |
+| **Entire selection** | A pattern covering every selected byte, even if a shorter prefix is unique. ([Screenshot](assets/ux/entire-selection.png)) |
+| **Shortest unique in selection** | A unique pattern anywhere within the range. The editor shows its offset from the selection start. ([Screenshot](assets/ux/shortest-selection.png)) |
+| **Unique from selection start** | A pattern that grows from the first selected byte until unique, staying inside the selection. ([Screenshot](assets/ux/selection-start.png)) |
 
 For **Entire selection** above 512 bytes, Create previews the first 128 bytes
 and leaves the clipboard unchanged. **Unchecked** means SigMaker has not

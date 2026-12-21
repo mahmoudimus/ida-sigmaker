@@ -519,3 +519,39 @@ class ProjectTests(unittest.TestCase):
         self.segments((0, bytes.fromhex("01010101000001020100020000010001020002000000")))
         project = sm._SignatureProject.from_table("Candidate = 01 00")
         self.assertEqual(self.resolve_steps(project)[0].matches, (3, 8))
+
+    def test_mixed_per_entry_rename_targets_resolve_apply_and_export_together(self):
+        from dataclasses import replace
+
+        self.functions()
+        mixed = replace(
+            self.project,
+            entries=(
+                replace(self.project.entries[0], function=True),
+                replace(self.project.entries[1], function=False),
+            ),
+        )
+        rows = sm._resolve_project(mixed, function=False)
+        self.assertEqual([(r.matches[0], r.rename_ea, r.function) for r in rows], [
+            (10, 6, True),
+            (20, 20, False),
+        ])
+        self.assertEqual(
+            sm._resolve_project(mixed, function=True),
+            rows,
+        )
+        script = sm._project_script(mixed, rows, [0, 1], False)
+        self.api.bin_search.side_effect = [(10, 0), (-1, 0), (20, 0), (-1, 0)]
+        with patch.dict(sys.modules, idaapi=self.api):
+            exec(script, {})
+        self.assertEqual(
+            [c.args[:2] for c in self.api.set_name.call_args_list],
+            [(6, "Alpha"), (20, "Beta")],
+        )
+        self.api.set_name.reset_mock()
+        result = sm._apply_project_renames(mixed, rows, [0, 1], False)
+        self.assertEqual(result, "Renamed 2 of 2.")
+        self.assertEqual(
+            [c.args[:2] for c in self.api.set_name.call_args_list],
+            [(6, "Alpha"), (20, "Beta")],
+        )

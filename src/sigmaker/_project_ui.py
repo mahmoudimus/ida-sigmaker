@@ -406,7 +406,7 @@ class _ProjectPage:
         self.project = self.incoming = self.stop = None
         self.rows = []
         self.key = None
-        self.saved = self.reviewing = False
+        self.saved = self.reviewing = self.default_function = False
         self.timer = C.QTimer(widget)
         self.timer.timeout.connect(self.poll)
         Events, Receiver, self.Worker = _project_worker_types(C)
@@ -564,10 +564,28 @@ class _ProjectPage:
         detail = W.QVBoxLayout(self.card)
         detail.setContentsMargins(8, 3, 8, 3)
         detail.setSpacing(2)
+        summary_row = W.QHBoxLayout()
+        summary_row.setSpacing(6)
         self.summary = host._label("")
         self.summary.setFont(host._mono)
         self.summary.setWordWrap(False)
-        detail.addWidget(self.summary)
+        summary_row.addWidget(self.summary, 1)
+        self.target_label = W.QLabel("Target")
+        self.target_mode = W.QComboBox()
+        self.target_mode.addItem("Default", None)
+        self.target_mode.addItem("Matched address", False)
+        self.target_mode.addItem("Containing function", True)
+        self.target_mode.setToolTip(
+            "Override whether this signature names the matched address or its containing function."
+        )
+        self.target_mode.currentIndexChanged.connect(
+            lambda _=0: self.run(self.set_entry_target)
+        )
+        self.target_label.hide()
+        self.target_mode.hide()
+        summary_row.addWidget(self.target_label)
+        summary_row.addWidget(self.target_mode)
+        detail.addLayout(summary_row)
         self.explanation = host._label("")
         detail.addWidget(self.explanation)
         layout.addWidget(self.card)
@@ -978,20 +996,45 @@ class _ProjectPage:
         self.pattern.setText(self.rows[index].entry.pattern if index >= 0 else "")
         self.pattern.setCursorPosition(0)
         if self.reviewing and index >= 0:
+            row = self.rows[index]
             summary = f"{item.text(0)}  ·  {item.text(1)} → {item.text(2)}"
             self.summary.setText(summary)
             self.summary.setToolTip(_plain_tooltip(summary))
-            self.explanation.setText(self.describe(self.rows[index]))
+            self.explanation.setText(self.describe(row))
+            self.target_mode.blockSignals(True)
+            mode_index = self.target_mode.findData(row.entry.function)
+            self.target_mode.setCurrentIndex(max(0, mode_index))
+            self.target_mode.blockSignals(False)
+            self.target_label.show()
+            self.target_mode.show()
         else:
             self.summary.clear()
             self.explanation.clear()
+            self.target_label.hide()
+            self.target_mode.hide()
         self.name_help.setVisible(self.rejected_name() is not None)
+
+    def set_entry_target(self):
+        if not self.reviewing or self.project is None or self.displayed is not self.rows:
+            return
+        index = self.tree.indexOfTopLevelItem(self.tree.currentItem())
+        if index < 0:
+            return
+        mode = self.target_mode.currentData()
+        entry = self.rows[index].entry
+        if entry.function == mode:
+            return
+        entries = list(self.project.entries)
+        entries[index] = dataclasses.replace(entry, function=mode)
+        self.project = dataclasses.replace(self.project, entries=tuple(entries))
+        self.saved = False
+        self.start_review(self.default_function)
 
     @staticmethod
     def describe(row):
         if not row.eligible(True):
             hint = {
-                "No containing function": "Switch to Matched address to name this location directly.",
+                "No containing function": "Set Target to Matched address to name this location directly.",
                 "Shared function tail": "Multiple functions share this code. Choose a different signature.",
                 "Address conflict": "Multiple signatures point to the same destination.",
             }.get(row.reason, "")
@@ -1004,6 +1047,8 @@ class _ProjectPage:
             )
         else:
             effect = "Names the match directly. Only a match at the entry renames a function."
+        if row.entry.function is not None:
+            effect += " Pinned for this entry."
         if not row.eligible(False):
             effect += " Replacing this user name requires approval."
         return effect
@@ -1280,7 +1325,7 @@ class _ProjectPage:
 
     def switch_mode(self, function):
         # Keep the displayed mode and table together until the new scan succeeds.
-        current = bool(self.rows and self.rows[0].function)
+        current = self.default_function
         (self.function_button if current else self.matched_button).setChecked(True)
         if current != function:
             self.start_review(function)
@@ -1289,6 +1334,7 @@ class _ProjectPage:
         def publish(rows, items):
             self.rows = rows
             self.reviewing = True
+            self.default_function = function
             (self.function_button if function else self.matched_button).setChecked(True)
             self.render(items)
 
@@ -1331,6 +1377,7 @@ class _ProjectPage:
 
     def rename(self):
         args = self.project, self.rows, self.selected(), self.override.isChecked()
+        default_function = self.default_function
 
         def apply(rows):
             result = _apply_project_renames(*args, verified_rows=rows)
@@ -1340,13 +1387,20 @@ class _ProjectPage:
             self.render()
             self.refresh(result)
 
-        self.begin(self.project, apply, function=self.rows[0].function)
+        self.begin(self.project, apply, function=default_function)
 
     def export_script(self):
         args = self.project, self.rows, self.selected(), self.override.isChecked()
-        self.begin(self.project, lambda rows: self.show_script(args, rows), function=self.rows[0].function)
+        default_function = self.default_function
+        self.begin(
+            self.project,
+            lambda rows: self.show_script(args, rows, default_function),
+            function=default_function,
+        )
 
-    def show_script(self, args, rows):
+    def show_script(self, args, rows, default_function=None):
+        if default_function is None:
+            default_function = self.default_function
         W = self.host._qt[0]
         key = self.key
         text = _project_script(*args, verified_rows=rows)
@@ -1389,4 +1443,4 @@ class _ProjectPage:
                         raise OSError(output.errorString())
                     self.note.setText(f"Exported to {path}.")
 
-                self.begin(self.project, write, function=args[1][0].function)
+                self.begin(self.project, write, function=default_function)

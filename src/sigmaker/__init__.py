@@ -5105,6 +5105,7 @@ def _project_context() -> tuple[str, str]:
 class _ProjectEntry:
     name: str
     pattern: str
+    function: bool | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -5134,11 +5135,28 @@ class _SignatureProject:
                 or not pattern.isprintable()
             ):
                 raise ValueError(f"Invalid pattern at entry {i}")
+            if entry.function is not None and type(entry.function) is not bool:
+                raise ValueError(f"Invalid rename target at entry {i}")
             SignatureSearcher._parse_search_signature(pattern)
 
     def to_bytes(self) -> bytes:
         self._validate()
-        data = json.dumps({"version": 1, **dataclasses.asdict(self)}, indent=2).encode()
+        entries = []
+        for entry in self.entries:
+            item = {"name": entry.name, "pattern": entry.pattern}
+            if entry.function is not None:
+                item["function"] = entry.function
+            entries.append(item)
+        data = json.dumps(
+            {
+                "version": 1,
+                "name": self.name,
+                "source": self.source,
+                "architecture": self.architecture,
+                "entries": entries,
+            },
+            indent=2,
+        ).encode()
         if len(data) > _PROJECT_MAX_BYTES:
             raise ValueError("Project exceeds 4 MiB")
         return data
@@ -5489,19 +5507,20 @@ def _classify_project(
     collected = []
     for entry, (matches, error) in zip(project.entries, results, strict=True):
         ea, blocked = None, ""
+        target_function = function if entry.function is None else entry.function
         names[entry.name] = names.get(entry.name, 0) + 1
         if len(matches) == 1:
             ea = matches[0]
-            if function:
+            if target_function:
                 ea, blocked = _project_function(ea)
-        collected.append((entry, matches, error, ea, blocked))
+        collected.append((entry, matches, error, ea, blocked, target_function))
         if ea is not None:
             addresses[ea] = addresses.get(ea, 0) + 1
         yield f"Checking conflicts {len(collected)}/{len(project.entries)}"
 
     target = _project_context()
     rows = []
-    for entry, matches, error, ea, blocked in collected:
+    for entry, matches, error, ea, blocked, target_function in collected:
         current = ""
         if error:
             status, reason = "Invalid", error
@@ -5536,7 +5555,9 @@ def _classify_project(
             else:
                 reason = "Ready"
         rows.append(
-            _ProjectRow(entry, matches, current, status, reason, target, ea, function)
+            _ProjectRow(
+                entry, matches, current, status, reason, target, ea, target_function
+            )
         )
         yield f"Checking names {len(rows)}/{len(collected)}"
     return rows
@@ -5559,11 +5580,15 @@ def _reviewed_rows(
     selected = [rows[i] for i in indices]
     if any(not row.eligible(override) for row in selected):
         raise ValueError("Selection contains blocked renames")
-    function = selected[0].function
-    if any(row.function != function for row in rows):
+    defaults = {row.function for row in rows if row.entry.function is None}
+    if len(defaults) > 1 or any(
+        row.entry.function is not None and row.function != row.entry.function
+        for row in rows
+    ):
         raise ValueError("Inconsistent project rename mode")
+    default_function = next(iter(defaults), False)
     if verified_rows is None:
-        verified_rows = _resolve_project(project, function=function)
+        verified_rows = _resolve_project(project, function=default_function)
     if rows != verified_rows:
         raise ValueError("Project results changed. Resolve and review again.")
     return selected
@@ -5615,15 +5640,15 @@ def _project_script(
                 row.reason == "Keep existing name",
                 image,
                 mask,
+                row.function,
             )
         )
     statements = ",\n    ".join(map(repr, plan))
     return f"""# SigMaker reviewed renames for IDAPython 9.x
 # Each row records destination, match, new name, previous name, explicit user-name
-# replacement approval, signature bytes and bit mask. Review before running.
+# replacement approval, signature bytes, bit mask and function-entry flag. Review before running.
 import idaapi as ida
 
-function = {selected[0].function!r}
 plan = [
     {statements},
 ]
@@ -5634,7 +5659,7 @@ if ida.retrieve_input_file_md5() != {digest!r}:
 start, end = ida.inf_get_min_ea(), ida.inf_get_max_ea()
 flags = ida.BIN_SEARCH_FORWARD | ida.BIN_SEARCH_CASE | ida.BIN_SEARCH_NOBREAK
 search = getattr(ida, "bin_search", None) or ida.bin_search3
-for ea, match, name, old, approved, image, mask in plan:
+for ea, match, name, old, approved, image, mask, function in plan:
     # Compile whole-byte wildcards, then verify partial nibbles separately.
     pattern = " ".join(f"{{b:02X}}" if m == 255 else "?" for b, m in zip(image, mask))
     binary = ida.compiled_binpat_vec_t()

@@ -1065,6 +1065,65 @@ class ProjectTests(unittest.TestCase):
             self.assertFalse(script.exists())
             self.assertIn("review again", page.note.text())
 
+    def test_per_entry_target_pinning_survives_global_mode_switch(self):
+        page = self.page
+        sm = self.sm
+        self.data[:] = bytes(4) + b"\xaa\xbb" + bytes(6) + b"\xcc\xdd" + bytes(4)
+        base = 0x100
+        segment = SimpleNamespace(start_ea=base, end_ea=base + len(self.data))
+        with (
+            patch.object(
+                sm.idaapi, "get_fchunk", side_effect=lambda ea: SimpleNamespace(refqty=1)
+            ),
+            patch.object(
+                sm.idaapi,
+                "get_func",
+                side_effect=lambda ea: SimpleNamespace(start_ea=0x100 if ea == 0x104 else 0x200),
+            ),
+            patch.object(sm.idaapi, "get_first_seg", return_value=segment),
+            patch.object(sm.idaapi, "get_next_seg", return_value=None),
+            patch.object(
+                sm.idaapi,
+                "get_bytes",
+                side_effect=lambda ea, n: bytes(self.data[ea - base : ea - base + n]),
+            ),
+            patch.object(sm.idaapi, "get_func_name", return_value=""),
+            patch.object(sm.idaapi, "get_name", return_value=""),
+            patch.object(sm.idaapi, "get_full_flags", return_value=0),
+            patch.object(sm.idaapi, "has_user_name", return_value=False),
+            patch.object(sm.idaapi, "is_mapped", return_value=True),
+            patch.object(sm.idaapi, "is_tail", return_value=False),
+            patch.object(sm.idaapi, "is_uname", return_value=True),
+            patch.object(sm.idaapi, "get_name_ea", return_value=sm.idaapi.BADADDR),
+        ):
+            page.set_project(self.project)
+            self.finish()
+            page.review.click()
+            self.finish()
+            self.assertFalse(page.target_mode.isHidden())
+            self.assertFalse(page.rows[0].function)
+            self.assertEqual(page.rows[0].rename_ea, 0x104)
+
+            # Pin row 0 to Containing function while default stays Matched address.
+            page.tree.setCurrentItem(page.tree.topLevelItem(0))
+            idx = page.target_mode.findData(True)
+            page.target_mode.setCurrentIndex(idx)
+            self.finish()
+            self.assertFalse(page.saved)
+            self.assertIs(page.project.entries[0].function, True)
+            self.assertIsNone(page.project.entries[1].function)
+            self.assertEqual((page.rows[0].rename_ea, page.rows[0].function), (0x100, True))
+            self.assertEqual((page.rows[1].rename_ea, page.rows[1].function), (0x10C, False))
+            self.assertIn("Pinned for this entry.", page.explanation.text())
+            self.assertEqual(page.selected(), [])
+
+            # Switching global mode updates unpinned row 1 and preserves row 0 pin.
+            page.function_button.click()
+            self.finish()
+            self.assertTrue(page.default_function)
+            self.assertEqual((page.rows[0].rename_ea, page.rows[0].function), (0x100, True))
+            self.assertEqual((page.rows[1].rename_ea, page.rows[1].function), (0x200, True))
+
 
 class StandaloneProjectTests(ProjectTests):
     standalone = True

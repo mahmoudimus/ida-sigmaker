@@ -118,12 +118,42 @@ class ProjectStorageTests(unittest.TestCase):
                 {"entries": (sm._ProjectEntry("A", "A" * 16385),)},
                 "Invalid pattern at entry 1",
             ),
+            (
+                {"entries": (sm._ProjectEntry("A", "AA", function="yes"),)},
+                "Invalid rename target at entry 1",
+            ),
+            (
+                {"entries": (sm._ProjectEntry("A", "AA", function=1),)},
+                "Invalid rename target at entry 1",
+            ),
         ):
             with (
                 self.subTest(message=message),
                 self.assertRaisesRegex(ValueError, message),
             ):
                 replace(self.project, **changes).to_bytes()
+
+    def test_entry_rename_target_serialization_is_backward_compatible(self):
+        import json
+
+        # Default entries omit "function" to stay byte-compatible with v1 JSON.
+        raw_default = json.loads(self.project.to_bytes())
+        self.assertNotIn("function", raw_default["entries"][0])
+        mixed = replace(
+            self.project,
+            entries=(
+                sm._ProjectEntry("Func", "AA BB", function=True),
+                sm._ProjectEntry("Offset", "CC DD", function=False),
+                sm._ProjectEntry("Follow", "EE FF"),
+            ),
+        )
+        encoded = mixed.to_bytes()
+        decoded = sm._SignatureProject.from_bytes(encoded)
+        self.assertEqual(decoded, mixed)
+        parsed = json.loads(encoded)["entries"]
+        self.assertIs(parsed[0]["function"], True)
+        self.assertIs(parsed[1]["function"], False)
+        self.assertNotIn("function", parsed[2])
 
     def test_reject_invalid_json_structure(self):
         for data, message in (

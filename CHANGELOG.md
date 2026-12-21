@@ -2,6 +2,13 @@
 
 All notable user-visible changes to this plugin are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.0-rc.3] - 2026-12-21
+
+### Added
+
+- Per-entry rename targets in **Project** review: pin individual entries to **Matched address** or **Containing function** (or leave on **Default** to follow the global toggle), so mid-function patterns for function names and struct offsets can be resolved, reviewed, applied, and exported together.
+- Optional `"function"` boolean on JSON project entries (omitted when on **Default** for byte-compatible v1 JSON). Exported IDAPython rename scripts now preflight each row using its own target mode.
+
 ## [2.0.0-rc.2] - 2026-12-19
 
 ### Added

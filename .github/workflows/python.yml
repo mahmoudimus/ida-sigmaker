@@ -57,7 +57,8 @@ jobs:
                 include:
                     - package: PySide6-Essentials
                       binding: PySide6
-                    - package: PyQt5
+                    # PyQt5 5.15.12 crashes at QApplication([]) in offscreen tests on Linux and macOS.
+                    - package: PyQt5==5.15.11
                       binding: PyQt5
         env:
             QT_PACKAGE: ${{ matrix.package }}

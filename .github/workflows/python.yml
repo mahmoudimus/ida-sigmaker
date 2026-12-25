@@ -60,6 +60,8 @@ jobs:
                     - package: PyQt5
                       binding: PyQt5
         env:
+            QT_PACKAGE: ${{ matrix.package }}
+            QT_BINDING: ${{ matrix.binding }}
             QT_QPA_PLATFORM: offscreen
             PYTHONPATH: src
         steps:
@@ -77,11 +79,13 @@ jobs:
               run: |
                   python -m venv "$RUNNER_TEMP/qt"
                   echo "$RUNNER_TEMP/qt/bin" >> "$GITHUB_PATH"
-                  "$RUNNER_TEMP/qt/bin/python" -m pip install "${{ matrix.package }}"
+                  "$RUNNER_TEMP/qt/bin/python" -m pip install "$QT_PACKAGE"
             - name: Verify UI tests loaded the selected binding
               run: |
                   python - <<'PY'
-                  from ${{ matrix.binding }}.QtWidgets import QApplication
+                  import importlib
+                  import os
+                  QApplication = importlib.import_module(os.environ["QT_BINDING"] + ".QtWidgets").QApplication
                   from tests import unit_test_qt, unit_test_editor
                   if unit_test_qt.QApplication is not QApplication or unit_test_editor.W.QApplication is not QApplication:
                       raise SystemExit("Unexpected or missing Qt binding")
@@ -93,15 +97,13 @@ jobs:
 
     unit-tests:
         runs-on: ubuntu-24.04
-        permissions:
-            contents: read
-            id-token: write
         strategy:
             matrix:
                 python-version: ["3.10"]
                 service: ["idapro-tests", "idapro-tests-9.2"]
         env:
             PYTHONPATH: ${{ github.workspace }}
+            SERVICE: ${{ matrix.service }}
         steps:
             - name: "Checkout ${{ github.ref }} ( ${{ github.sha }} )"
               uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -120,10 +122,6 @@ jobs:
                   registry: ghcr.io
                   username: ${{ github.actor }}
                   password: ${{ secrets.GHCR_TOKEN }}
-
-            - name: Try logging in to GHCR
-              run: |
-                  echo "${{ secrets.GHCR_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
             - name: Create a .env file if it doesn't exist
               run: |
@@ -145,12 +143,12 @@ jobs:
               if: steps.docker-cache.outputs.cache-hit == 'true'
               run: |
                   echo "Loading Docker image from cache..."
-                  docker load -i /tmp/docker-cache/${{ matrix.service }}.tar || echo "No cached image to load."
+                  docker load -i "/tmp/docker-cache/$SERVICE.tar" || echo "No cached image to load."
 
             - name: Run tests
               run: |
                   set -e
-                  timeout 300s docker compose run --rm --entrypoint bash ${{ matrix.service }} -c "
+                  timeout 300s docker compose run --rm --entrypoint bash "$SERVICE" -c "
                       ulimit -v 2097152
                       set -e
                       pip install coverage tomli
@@ -164,8 +162,34 @@ jobs:
                   "
                   docker compose logs
 
-            - name: Upload primary coverage report
+            - name: Save primary coverage report
               if: matrix.service == 'idapro-tests'
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: primary-coverage
+                  path: coverage.xml
+                  if-no-files-found: error
+
+            - name: Save Docker image to cache
+              if: steps.docker-cache.outputs.cache-hit != 'true'
+              run: |
+                  echo "Caching docker image for next run..."
+                  mkdir -p /tmp/docker-cache
+                  docker image ls
+                  image=$(docker compose config --images "$SERVICE")
+                  docker save "$image" -o "/tmp/docker-cache/$SERVICE.tar" || echo "Failed to save image."
+
+    coverage-upload:
+        needs: unit-tests
+        runs-on: ubuntu-24.04
+        permissions:
+            id-token: write
+        steps:
+            - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+              with:
+                  name: primary-coverage
+
+            - name: Upload primary coverage report
               uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
               with:
                   files: coverage.xml
@@ -174,22 +198,3 @@ jobs:
                   name: idapro-9.3
                   use_oidc: true
                   fail_ci_if_error: false
-
-            - name: Save Docker image to cache
-              if: steps.docker-cache.outputs.cache-hit != 'true'
-              run: |
-                  echo "Caching docker image for next run..."
-                  mkdir -p /tmp/docker-cache
-                  docker image ls
-                  TAG="${{ matrix.service }}"
-                  SHA_NAME=$(curl -s -u ${{ secrets.GHCR_TOKEN }} \
-                    -H "Accept: application/vnd.github+json" \
-                    -H "X-GitHub-Api-Version: 2022-11-28" \
-                    https://api.github.com/users/mahmoudimus/packages/container/idapro-linux/versions | \
-                    jq -r ".[]|select(.metadata.container.tags[]==\"${TAG}\")|.name")
-                  echo "SHA_NAME: ${SHA_NAME}"
-                  # shellcheck disable=SC2046,SC2086
-                  docker save $(docker images --format '{{.Repository}}')@${SHA_NAME} -o /tmp/docker-cache/${{ matrix.service }}.tar || echo "Failed to save image."
-                  # Only save the image if it was not restored from cache
-                  # The cache will be updated for future runs
-                  # Note: actions/cache@v4 will automatically upload the cache at the end of the job

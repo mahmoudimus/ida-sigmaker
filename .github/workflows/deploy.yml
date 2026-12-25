@@ -19,13 +19,39 @@ concurrency:
     group: ${{ github.workflow }}-${{ github.event.workflow_run.id || github.ref || github.run_id }}
     cancel-in-progress: true
 
+permissions:
+    contents: read
+
 jobs:
+    authorize:
+        runs-on: ubuntu-latest
+        if: >-
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'workflow_run' &&
+            github.repository == 'mahmoudimus/ida-sigmaker' &&
+            github.event.workflow_run.head_repository.full_name == github.repository &&
+            github.event.workflow_run.path == '.github/workflows/release.yml' &&
+            (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+            github.event.workflow_run.conclusion == 'success' &&
+            startsWith(github.event.workflow_run.head_branch, 'v'))
+        steps:
+            # A manual Release run can originate on a branch. Only build the
+            # upstream commit if it matches the actual release tag.
+            - name: Verify upstream release tag
+              if: github.event_name == 'workflow_run'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  TAG: ${{ github.event.workflow_run.head_branch }}
+                  EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
+              run: |
+                  git check-ref-format "refs/tags/$TAG"
+                  encoded_ref=$(jq -rn --arg ref "refs/tags/$TAG" '$ref | @uri')
+                  actual_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$encoded_ref" --jq '.sha')
+                  test "$actual_sha" = "$EXPECTED_SHA"
+
     build_wheels:
         name: Build wheels for ${{ matrix.os }}
-        if: >-
-            github.event_name != 'workflow_run' ||
-            (github.event.workflow_run.conclusion == 'success' &&
-            startsWith(github.event.workflow_run.head_branch, 'v'))
+        needs: authorize
         runs-on: ${{ matrix.runs-on }}
         strategy:
             matrix:
@@ -51,7 +77,8 @@ jobs:
         steps:
             - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
               with:
-                  ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+                  ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+                  persist-credentials: false
 
             - name: Build wheels
               uses: pypa/cibuildwheel@8d2b08b68458a16aeb24b64e68a09ab1c8e82084 # v3.4.1
@@ -74,15 +101,13 @@ jobs:
 
     build_sdist:
         name: Build source distribution
-        if: >-
-            github.event_name != 'workflow_run' ||
-            (github.event.workflow_run.conclusion == 'success' &&
-            startsWith(github.event.workflow_run.head_branch, 'v'))
+        needs: authorize
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
               with:
-                  ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+                  ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+                  persist-credentials: false
 
             - name: Display version
               run: |
@@ -123,13 +148,9 @@ jobs:
         runs-on: ubuntu-latest
         name: Upload to pypi
         if: >-
-            github.repository_owner == 'mahmoudimus' &&
-            (
-            (github.event_name == 'workflow_dispatch' && inputs.publish == true) ||
-            (github.event_name == 'workflow_run' &&
-            github.event.workflow_run.conclusion == 'success' &&
-            startsWith(github.event.workflow_run.head_branch, 'v'))
-            )
+            github.repository == 'mahmoudimus/ida-sigmaker' &&
+            (github.event_name == 'workflow_run' ||
+            (github.event_name == 'workflow_dispatch' && inputs.publish == true))
         permissions:
             # IMPORTANT: this permission is mandatory for trusted publishing
             id-token: write
@@ -148,13 +169,6 @@ jobs:
               working-directory: dist
 
             - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
-              if: ${{
-                  github.repository_owner == 'mahmoudimus' &&
-                  (inputs.publish == true ||
-                  (github.event_name == 'workflow_run' &&
-                  github.event.workflow_run.conclusion == 'success' &&
-                  startsWith(github.event.workflow_run.head_branch, 'v')))
-                  }}
               # See https://docs.pypi.org/trusted-publishers/using-a-publisher/
               with:
                   skip-existing: true

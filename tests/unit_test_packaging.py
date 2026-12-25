@@ -34,6 +34,30 @@ SUPPORTED_IDA_VERSIONS = [
 
 
 class TestWorkflowConfiguration(unittest.TestCase):
+    def test_only_publish_jobs_have_write_permissions(self):
+        expected = {
+            ("release.yml", "release"): "contents",
+            ("deploy.yml", "upload_to_pypi"): "id-token",
+            ("python.yml", "coverage-upload"): "id-token",
+        }
+        actual = {}
+        for workflow in (ROOT / ".github/workflows").glob("*.yml"):
+            header, jobs = workflow.read_text().split("\njobs:\n", 1)
+            self.assertIn("permissions:\n    contents: read\n", header)
+            self.assertNotIn("write", header)
+            for name, body in re.findall(r"^    ([\w-]+):\n(.*?)(?=^    [\w-]+:|\Z)", jobs, re.M | re.S):
+                with self.subTest(workflow=workflow.name, job=name):
+                    self.assertEqual(body.count("actions/checkout@"), body.count("persist-credentials: false"))
+                    self.assertNotIn("write-all", body)
+                    grants = re.findall(r"^ +([\w-]+): write$", body, re.M)
+                    if grants:
+                        self.assertEqual(len(grants), 1)
+                        actual[workflow.name, name] = grants[0]
+                        if grants[0] == "id-token":
+                            self.assertNotIn("actions/checkout@", body)
+                            self.assertIn("actions/download-artifact@", body)
+        self.assertEqual(actual, expected)
+
     def test_external_actions_are_pinned_to_commit_shas(self):
         workflows = ROOT / ".github" / "workflows"
         for workflow in (*workflows.glob("*.yml"), *workflows.glob("*.yaml")):
@@ -155,7 +179,18 @@ class TestHCLIPackaging(unittest.TestCase):
             "github.event.workflow_run.id || github.ref || github.run_id",
             deploy_workflow,
         )
-        self.assertIn("github.event.workflow_run.head_sha || github.ref", deploy_workflow)
+        self.assertEqual(deploy_workflow.count("github.event.workflow_run.head_sha || github.sha"), 2)
+        self.assertEqual(deploy_workflow.count("needs: authorize"), 2)
+        self.assertIn("needs: [build_wheels, build_sdist]", deploy_workflow)
+        gate = deploy_workflow.split("    authorize:", 1)[1].split("    build_wheels:", 1)[0]
+        self.assertIn("github.repository == 'mahmoudimus/ida-sigmaker'", gate)
+        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", gate)
+        self.assertIn("github.event.workflow_run.path == '.github/workflows/release.yml'", gate)
+        self.assertEqual(
+            re.findall(r"github.event.workflow_run.event == '([^']+)'", gate),
+            ["push", "workflow_dispatch"],
+        )
+        self.assertIn('test "$actual_sha" = "$EXPECTED_SHA"', gate)
         self.assertIn("github.event.workflow_run.conclusion == 'success'", deploy_workflow)
         self.assertIn("startsWith(github.event.workflow_run.head_branch, 'v')", deploy_workflow)
 

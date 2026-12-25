@@ -19,6 +19,10 @@ permissions:
 
 jobs:
     prepare:
+        if: >-
+            github.repository == 'mahmoudimus/ida-sigmaker' &&
+            (github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'push' && github.ref_type == 'tag'))
         runs-on: ubuntu-latest
         outputs:
             tag: ${{ steps.version.outputs.tag }}
@@ -41,6 +45,7 @@ jobs:
                     echo "Release tag must use vMAJOR.MINOR.PATCH: $TAG" >&2
                     exit 1
                   fi
+                  git check-ref-format "refs/tags/$TAG"
                   {
                     echo "ref=refs/tags/$TAG"
                     echo "tag=$TAG"
